@@ -9,11 +9,11 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
-from blender_worker import discover_tasks, label_warnings
+from blender_worker import discover_tasks, find_done, label_warnings
 
 
 # Số phiên bản duy nhất: build.ps1 đọc dòng này để đặt cho bộ cài.
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 DEFAULT_BLENDER_EXE = r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe"
 
@@ -635,62 +635,99 @@ class DentalBatchApp:
         except ValueError:  # khác ổ đĩa
             return False
 
-    def _confirm_preview(self, tasks, out_dir):
-        """Bảng xem trước nơi xuất và chữ sẽ khắc; trả về True nếu người dùng đồng ý chạy."""
+    def _confirm_preview(self, tasks, done, out_dir):
+        """Bảng xem trước nơi xuất và chữ sẽ khắc.
+
+        Trả về None nếu hủy, True nếu chạy và bỏ qua file đã xong, False nếu làm lại tất cả.
+        """
         rows = []
         for in_path, out_path, filename, case_code, jaw_label, _base in tasks:
             warning = ", ".join(label_warnings(filename, case_code))
-            rows.append((in_path, (os.path.relpath(out_path, out_dir), case_code, jaw_label, warning)))
-        rows.sort(key=lambda row: not row[1][3])  # file cần chú ý lên đầu
-        warned = sum(1 for _, values in rows if values[3])
+            rows.append((in_path, out_path, (os.path.relpath(out_path, out_dir), case_code, jaw_label, "", warning)))
+        # File cần chú ý lên đầu, file đã xong xuống cuối
+        rows.sort(key=lambda row: (row[1] in done, not row[2][4]))
 
-        confirmed = []
+        result = []
+        skip_var = tk.BooleanVar(master=self.root, value=bool(done))
         dlg = tk.Toplevel(self.root, bg="#F3F5F8")
         dlg.title("Xem trước khi xử lý")
         dlg.geometry(f"820x500+{self.root.winfo_rootx() + 20}+{self.root.winfo_rooty() + 60}")
         dlg.minsize(640, 360)
         dlg.transient(self.root)
 
-        if warned:
-            ttk.Label(
-                dlg, foreground="#B91C1C", font=("Segoe UI", 9, "bold"), wraplength=780, justify="left",
-                text=f"{warned}/{len(rows)} file sẽ khắc chữ mặc định vì không đọc được mã (dòng màu đỏ).\n"
-                     "Nên bấm Hủy, đổi tên thư mục ca cho có mã (ví dụ LX001) hoặc tên file (ví dụ Processed_L_55) rồi chạy lại."
-            ).pack(anchor="w", padx=12, pady=(10, 0))
-        ttk.Label(dlg, text=f"{len(rows)} file sẽ được xuất vào: {os.path.normpath(out_dir)}").pack(
-            anchor="w", padx=12, pady=(10, 4)
+        lbl_warning = ttk.Label(
+            dlg, foreground="#B91C1C", font=("Segoe UI", 9, "bold"), wraplength=780, justify="left"
         )
+        lbl_summary = ttk.Label(dlg)
+        lbl_summary.pack(anchor="w", padx=12, pady=(10, 4))
 
         def accept():
-            confirmed.append(True)
+            result.append(skip_var.get())
             dlg.destroy()
 
         frm_btns = ttk.Frame(dlg)
         frm_btns.pack(side="bottom", fill="x", padx=12, pady=10)
         ttk.Button(frm_btns, text="Hủy", command=dlg.destroy).pack(side="right")
-        ttk.Button(
-            frm_btns, text="Vẫn chạy" if warned else "Bắt đầu chạy", style="Accent.TButton", command=accept
-        ).pack(side="right", padx=(0, 6))
+        btn_run = ttk.Button(frm_btns, style="Accent.TButton", command=accept)
+        btn_run.pack(side="right", padx=(0, 6))
+        if done:
+            ttk.Checkbutton(
+                frm_btns, text=f"Bỏ qua {len(done)} file đã xong (bỏ tích để làm lại, sẽ ghi đè)",
+                variable=skip_var, command=lambda: refresh()
+            ).pack(side="left")
         lbl_source = ttk.Label(dlg, text="Bấm vào một dòng để xem file gốc.", wraplength=780, justify="left")
         lbl_source.pack(side="bottom", anchor="w", padx=12, pady=(6, 0))
 
         frm_table = ttk.Frame(dlg)
         frm_table.pack(fill="both", expand=True, padx=12)
-        tree = ttk.Treeview(frm_table, columns=("out", "left", "right", "warning"), show="headings", selectmode="browse")
+        tree = ttk.Treeview(
+            frm_table, columns=("out", "left", "right", "status", "warning"), show="headings", selectmode="browse"
+        )
         for col, title, width in (
-            ("out", "Nơi xuất", 420), ("left", "Khắc trái", 80), ("right", "Khắc phải", 80), ("warning", "Cần chú ý", 190)
+            ("out", "Nơi xuất", 330), ("left", "Khắc trái", 70), ("right", "Khắc phải", 70),
+            ("status", "Trạng thái", 130), ("warning", "Cần chú ý", 170)
         ):
             tree.heading(col, text=title, anchor="w")
             tree.column(col, width=width, anchor="w", stretch=col == "out")
         tree.tag_configure("warning", foreground="#B91C1C")
+        tree.tag_configure("skipped", foreground="#9CA3AF")
         scr = ttk.Scrollbar(frm_table, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scr.set)
         scr.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
 
         sources = {}
-        for in_path, values in rows:
-            sources[tree.insert("", "end", values=values, tags=("warning",) if values[3] else ())] = in_path
+        items = []
+        for in_path, out_path, values in rows:
+            item = tree.insert("", "end", values=values)
+            sources[item] = in_path
+            items.append((item, out_path, os.path.exists(out_path), values[4]))
+
+        def refresh():
+            to_run = warned = 0
+            for item, out_path, exists, warning in items:
+                if skip_var.get() and out_path in done:
+                    status, tag = "Đã xong, bỏ qua", "skipped"
+                else:
+                    status, tag = ("Làm lại (ghi đè)" if exists else "Mới"), ("warning" if warning else "")
+                    to_run += 1
+                    warned += bool(warning)
+                tree.set(item, "status", status)
+                tree.item(item, tags=(tag,) if tag else ())
+
+            lbl_summary.configure(text=f"{to_run} file sẽ được xử lý và xuất vào: {os.path.normpath(out_dir)}")
+            btn_run.configure(text="Vẫn chạy" if warned else "Bắt đầu chạy", state="normal" if to_run else "disabled")
+            if warned:
+                lbl_warning.configure(
+                    text=f"{warned}/{to_run} file sẽ khắc chữ mặc định vì không đọc được mã (dòng màu đỏ).\n"
+                         "Nên bấm Hủy, đổi tên thư mục ca cho có mã (ví dụ LX001) hoặc tên file "
+                         "(ví dụ Processed_L_55) rồi chạy lại."
+                )
+                lbl_warning.pack(anchor="w", padx=12, pady=(10, 0), before=lbl_summary)
+            else:
+                lbl_warning.pack_forget()
+
+        refresh()
 
         def show_source(_event):
             if tree.selection():
@@ -700,7 +737,7 @@ class DentalBatchApp:
 
         dlg.grab_set()
         self.root.wait_window(dlg)
-        return bool(confirmed)
+        return result[0] if result else None
 
     def start_processing(self):
         if self.is_running:
@@ -751,9 +788,16 @@ class DentalBatchApp:
             return
 
         self._save_config()
-        if not self._confirm_preview(tasks, out_dir):
+        done_file = os.path.join(os.path.dirname(self._config_file_path()), "processed_files.json")
+        run_settings = {**parsed_params, "APP_VERSION": APP_VERSION}
+        done = find_done(tasks, done_file, run_settings)
+        skip_done = self._confirm_preview(tasks, done, out_dir)
+        if skip_done is None:
             self.append_log("Đã hủy ở bước xem trước, chưa xử lý file nào.")
             return
+
+        skipped = len(done) if skip_done else 0
+        stl_count -= skipped
 
         os.makedirs(out_dir, exist_ok=True)
         self.progress_file = os.path.join(tempfile.gettempdir(), f"dental_prog_{uuid.uuid4().hex}.json")
@@ -773,7 +817,7 @@ class DentalBatchApp:
         for d in in_dirs:
             self.append_log(f"Đầu vào: {d}")
         self.append_log(f"Đầu ra: {out_dir}")
-        self.append_log(f"Số file 'Processed*.stl' tìm thấy: {stl_count}")
+        self.append_log(f"Số file cần xử lý: {stl_count}" + (f" (bỏ qua {skipped} file đã xong)" if skipped else ""))
         self.append_log("Thông số: " + ", ".join(f"{k}={v}" for k, v in parsed_params.items()))
 
         run_headless = self.run_headless_var.get()
@@ -789,6 +833,9 @@ class DentalBatchApp:
         env["DENTAL_INPUT_FOLDERS"] = json.dumps(in_dirs)
         env["DENTAL_OUTPUT_FOLDER"] = out_dir
         env["DENTAL_PROGRESS_FILE"] = self.progress_file
+        env["DENTAL_DONE_FILE"] = done_file
+        env["DENTAL_SKIP_DONE"] = "1" if skip_done else "0"
+        env["DENTAL_RUN_SETTINGS"] = json.dumps(run_settings)
         env["DENTAL_OPEN_SCULPT_UI"] = "1" if want_sculpt else "0"
         for k, v in parsed_params.items():
             env[f"DENTAL_{k}"] = v

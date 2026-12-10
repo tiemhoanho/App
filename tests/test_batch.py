@@ -4,6 +4,7 @@ import gc
 import json
 import math
 import os
+import stat
 import struct
 import sys
 import tempfile
@@ -230,7 +231,100 @@ class LabelWarningTests(unittest.TestCase):
         self.assertEqual(self.warnings("A LX001", "Processed_Upper.stl"), ["Không có số bước"])
 
 
+class DoneRecordTests(unittest.TestCase):
+    SETTINGS = {"VOXEL_SIZE_MM": "0.075", "APP_VERSION": "1.0.0"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.in_dir = os.path.join(tmp.name, "in")
+        self.source = os.path.join(self.in_dir, "A LX001", "55", "Processed_L_55.stl")
+        write_stl(self.source, flat_tris())
+        self.record = os.path.join(tmp.name, "processed.json")
+        (self.task,) = worker.discover_tasks([self.in_dir], os.path.join(tmp.name, "out"))
+        write_stl(self.task[1], flat_tris())
+        worker.mark_done(self.record, self.task, worker.task_signature(self.task, self.SETTINGS))
+
+    def is_done(self, task=None, settings=None):
+        task = task or self.task
+        return worker.find_done([task], self.record, settings or self.SETTINGS) == {task[1]}
+
+    def test_unchanged_file_is_done(self):
+        self.assertTrue(self.is_done())
+
+    def test_output_edited_by_hand_is_still_done(self):
+        write_stl(self.task[1], flat_tris() * 2)
+        self.assertTrue(self.is_done())
+
+    def test_changed_source_is_not_done(self):
+        write_stl(self.source, flat_tris() * 2)
+        self.assertFalse(self.is_done())
+
+    def test_changed_settings_are_not_done(self):
+        self.assertFalse(self.is_done(settings={**self.SETTINGS, "VOXEL_SIZE_MM": "0.1"}))
+        self.assertFalse(self.is_done(settings={**self.SETTINGS, "APP_VERSION": "1.0.1"}))
+
+    def test_changed_engraving_is_not_done(self):
+        self.assertFalse(self.is_done(task=(*self.task[:3], "LX999", *self.task[4:])))
+
+    def test_deleted_or_empty_output_is_not_done(self):
+        open(self.task[1], "w").close()
+        self.assertFalse(self.is_done())
+        os.remove(self.task[1])
+        self.assertFalse(self.is_done())
+
+    def test_forgotten_file_is_not_done(self):
+        worker.forget_done(self.record, self.task)
+        self.assertFalse(self.is_done())
+
+    def test_damaged_record_means_nothing_is_done(self):
+        for content in ("{broken", "[]", '{"x": 1}'):
+            with open(self.record, "w") as f:
+                f.write(content)
+            self.assertFalse(self.is_done())
+
+
 class PreviewTests(unittest.TestCase):
+    def test_done_files_are_skipped_unless_unticked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for step in ("55", "56"):
+                write_stl(os.path.join(tmp, "in", "A LX001", step, f"Processed_L_{step}.stl"), flat_tris())
+            out = os.path.join(tmp, "out")
+            tasks = worker.discover_tasks([os.path.join(tmp, "in")], out)
+            write_stl(tasks[0][1], flat_tris())
+            everything = {t[1] for t in tasks}
+
+            def preview(done, untick):
+                seen = {}
+                root = tk.Tk()
+
+                def act():
+                    dlg = open_dialog(root)
+                    (tree,) = [w for w in walk(dlg) if w.winfo_class() == "Treeview"]
+                    (box,) = [w for w in walk(dlg) if w.winfo_class() == "TCheckbutton"]
+                    if untick:
+                        box.invoke()
+                    seen["status"] = sorted(tree.set(i, "status") for i in tree.get_children())
+                    click(dlg, "Bắt đầu chạy")  # nút bị khóa thì invoke không làm gì
+                    if dlg.winfo_exists():
+                        click(dlg, "Hủy")
+
+                try:
+                    with mock.patch.object(
+                        app_module.DentalBatchApp, "_config_file_path", lambda _: os.path.join(tmp, "config.json")
+                    ):
+                        app = app_module.DentalBatchApp(root)
+                        root.after(200, act)
+                        return app._confirm_preview(tasks, done, out), seen["status"]
+                finally:
+                    root.destroy()
+                    app = root = None
+                    gc.collect()
+
+            self.assertEqual(preview({tasks[0][1]}, False), (True, ["Mới", "Đã xong, bỏ qua"]))
+            self.assertEqual(preview({tasks[0][1]}, True), (False, ["Làm lại (ghi đè)", "Mới"]))
+            self.assertEqual(preview(everything, False)[0], None)  # không còn gì để chạy
+
     def preview(self, files, button):
         """Bấm Bắt đầu rồi bấm button trong bảng xem trước."""
         seen = {}
@@ -269,7 +363,7 @@ class PreviewTests(unittest.TestCase):
 
     def test_shows_output_and_engraving_then_runs(self):
         seen = self.preview(["A LX001/x/55/Processed_L_55.stl"], "Bắt đầu chạy")
-        self.assertEqual(seen["rows"], [(os.path.join("A LX001", "55", "Processed_L_55.stl"), "LX001", "L55", "")])
+        self.assertEqual(seen["rows"], [(os.path.join("A LX001", "55", "Processed_L_55.stl"), "LX001", "L55", "Mới", "")])
         self.assertTrue(seen["started"])
 
     def test_files_without_code_are_listed_first_with_warning(self):
@@ -277,7 +371,7 @@ class PreviewTests(unittest.TestCase):
             ["A LX001/55/Processed_L_55.stl", "NGUYEN B/55/Processed_L_55.stl"], "Vẫn chạy"
         )
         self.assertEqual(
-            seen["rows"][0], (os.path.join("NGUYEN B", "55", "Processed_L_55.stl"), "CASE", "L55", "Không có mã ca")
+            seen["rows"][0], (os.path.join("NGUYEN B", "55", "Processed_L_55.stl"), "CASE", "L55", "Mới", "Không có mã ca")
         )
         self.assertIn("1/2 file", seen["text"])
         self.assertTrue(seen["started"])
@@ -411,7 +505,7 @@ class OutputFolderGuardTests(unittest.TestCase):
                     app.set_input_dirs([in_dir])
                     app.output_var.set(os.path.join(tmp, out_rel))
                     app.blender_var.set(sys.executable)
-                    app._confirm_preview = lambda tasks, out_dir: True
+                    app._confirm_preview = lambda tasks, done, out_dir: True
                     app.start_processing()
                     return thread.called, warning.call_count
             finally:
@@ -539,6 +633,36 @@ class EndToEndTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(out), self.log)
         self.assertIn("Trái='LX001'", self.log)
         self.assertIn("Trái='LX002'", self.log)
+
+    def test_output_that_cannot_be_overwritten_is_reported_and_not_done(self):
+        write_stl(os.path.join(self.in_dir, "A LX001", "55", "Processed_L_55.stl"), arch_tris())
+        out = os.path.join(self.out_dir, "A LX001", "55", "Processed_L_55.stl")
+        write_stl(out, flat_tris())
+        os.chmod(out, stat.S_IREAD)
+        try:
+            kind, message = self.run_app()
+        finally:
+            os.chmod(out, stat.S_IWRITE)
+        self.assertEqual(kind, "warning", (message, self.log))
+        self.assertIn("Processed_L_55.stl", message)
+        self.assertEqual(self.run_app()[0], "info", self.log)  # lần sau vẫn được làm lại
+
+    def test_second_run_only_processes_unfinished_files(self):
+        case = os.path.join(self.in_dir, "A LX001")
+        write_stl(os.path.join(case, "55", "Processed_L_55.stl"), arch_tris())
+        write_stl(os.path.join(case, "56", "Processed_L_56.stl"), flat_tris())  # không cắt được
+        self.assertEqual(self.run_app()[0], "warning", self.log)
+        finished = os.path.join(self.out_dir, "A LX001", "55", "Processed_L_55.stl")
+        before = os.stat(finished).st_mtime_ns
+
+        write_stl(os.path.join(case, "57", "Processed_L_57.stl"), arch_tris())
+        kind, message = self.run_app()
+        self.assertEqual(os.stat(finished).st_mtime_ns, before)
+        self.assertNotIn("Đang xử lý: Processed_L_55", self.log)
+        self.assertIn("Đang xử lý: Processed_L_56", self.log)
+        self.assertIn("Đang xử lý: Processed_L_57", self.log)
+        self.assertEqual(kind, "warning", self.log)
+        self.assertIn("1/2 file", message)
 
     def test_broken_and_untrimmed_files_are_named_in_warning(self):
         case = os.path.join(self.in_dir, "AB123", "01")

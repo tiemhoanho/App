@@ -20,6 +20,10 @@ except ImportError:
 INPUT_FOLDERS = json.loads(os.environ.get("DENTAL_INPUT_FOLDERS") or r'["D:\\STL_Input"]')
 OUTPUT_FOLDER = os.environ.get("DENTAL_OUTPUT_FOLDER", r"D:\STL_Output")
 PROGRESS_FILE = os.environ.get("DENTAL_PROGRESS_FILE", "")
+# Ghi nhớ file đã xong: nơi lưu, có bỏ qua chúng không, và thông số dùng để so sánh
+DONE_FILE = os.environ.get("DENTAL_DONE_FILE", "")
+SKIP_DONE = os.environ.get("DENTAL_SKIP_DONE", "0") == "1"
+RUN_SETTINGS = json.loads(os.environ.get("DENTAL_RUN_SETTINGS") or "{}")
 OPEN_SCULPT_UI = os.environ.get("DENTAL_OPEN_SCULPT_UI", "1") == "1"
 
 
@@ -233,6 +237,66 @@ def discover_tasks(input_folders, base_output_folder):
 
                 tasks.append((in_path, out_path, f, case_code, jaw_label, base))
     return resolve_output_collisions(tasks, base_output_folder, multiple)
+
+
+def _path_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _load_done(done_file):
+    try:
+        with open(done_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_done(done_file, records):
+    os.makedirs(os.path.dirname(os.path.abspath(done_file)), exist_ok=True)
+    tmp_path = done_file + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(records, f, ensure_ascii=False, indent=1)
+    os.replace(tmp_path, done_file)
+
+
+def task_signature(task, settings):
+    """Mọi thứ ảnh hưởng tới kết quả; khác đi thì phải làm lại file."""
+    in_path, _out_path, _filename, case_code, jaw_label, _base = task
+    info = os.stat(in_path)
+    return {
+        "source": _path_key(in_path),
+        "size": info.st_size,
+        "mtime_ns": info.st_mtime_ns,
+        "labels": [case_code, jaw_label],
+        "settings": settings,
+    }
+
+
+def mark_done(done_file, task, signature):
+    records = _load_done(done_file)
+    records[_path_key(task[1])] = signature
+    _save_done(done_file, records)
+
+
+def forget_done(done_file, task):
+    records = _load_done(done_file)
+    if records.pop(_path_key(task[1]), None) is not None:
+        _save_done(done_file, records)
+
+
+def find_done(tasks, done_file, settings):
+    """Các đường dẫn đầu ra đã xong. Không so nội dung đầu ra để giữ file đã chỉnh tay."""
+    records = _load_done(done_file)
+    done = set()
+    for task in tasks:
+        record = records.get(_path_key(task[1]))
+        try:
+            if record and os.path.getsize(task[1]) > 0 and record == task_signature(task, settings):
+                done.add(task[1])
+        except OSError:
+            pass
+    return done
 
 
 def create_3d_text_cutter(text_str, center_xy, local_base_z, occlusal_dir, molar_dir, max_width, text_size=5.0, depth=0.35):
@@ -620,18 +684,22 @@ def attach_script_to_text_editor_and_sculpt(script_path):
 def batch_process_stl():
     os.makedirs(OUTPUT_FOLDER, exist_ok=True)
     tasks = discover_tasks(INPUT_FOLDERS, OUTPUT_FOLDER)
+    if DONE_FILE and SKIP_DONE:
+        done = find_done(tasks, DONE_FILE, RUN_SETTINGS)
+        tasks = [t for t in tasks if t[1] not in done]
     total = len(tasks)
 
     if total == 0:
-        write_progress(0, 0, "Không tìm thấy file .stl nào có chứa 'Processed' trong thư mục đầu vào!", status="error")
+        write_progress(0, 0, "Không có file 'Processed' .stl nào cần xử lý!", status="error")
         return
 
-    write_progress(0, total, f"Tìm thấy {total} file STL hợp lệ. Bắt đầu xử lý...", status="running")
+    write_progress(0, total, f"Có {total} file STL cần xử lý. Bắt đầu...", status="running")
     exported_list = []
     failed_count = 0
     problems = []
 
-    for idx, (in_path, out_path, filename, left_label, right_label, base) in enumerate(tasks, 1):
+    for idx, task in enumerate(tasks, 1):
+        in_path, out_path, filename, left_label, right_label, base = task
         rel_in_path = os.path.relpath(in_path, os.path.dirname(os.path.abspath(base)))
         write_progress(
             idx - 1, total,
@@ -642,6 +710,7 @@ def batch_process_stl():
         try:
             clear_scene()
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            signature = task_signature(task, RUN_SETTINGS)
 
             bpy.ops.wm.stl_import(filepath=in_path)
             imported_objs = [o for o in bpy.context.scene.objects if o.type == 'MESH']
@@ -664,13 +733,24 @@ def batch_process_stl():
                 obj.select_set(True)
                 bpy.context.view_layer.objects.active = obj
 
+                # Xóa ghi nhớ trước khi ghi đè, để nếu bị dừng giữa chừng thì file dở không bị coi là xong.
+                if DONE_FILE:
+                    forget_done(DONE_FILE, task)
+                old_mtime = os.stat(out_path).st_mtime_ns if os.path.exists(out_path) else None
                 bpy.ops.wm.stl_export(filepath=out_path, export_selected_objects=True, ascii_format=False)
+                if os.stat(out_path).st_mtime_ns == old_mtime:
+                    raise RuntimeError("Không ghi đè được file đầu ra (đang bị khóa hoặc chỉ đọc)")
                 size_mb = os.path.getsize(out_path) / (1024 * 1024)
                 msg = f"[{idx}/{total}] Hoàn tất: {out_path} ({size_mb:.2f} MB)"
                 exported_list.append(out_path)
                 if warning:
                     problems.append({"file": rel_in_path, "reason": warning})
                     msg = f"[{idx}/{total}] CẦN KIỂM TRA: {out_path} - {warning}"
+                elif DONE_FILE:
+                    try:
+                        mark_done(DONE_FILE, task, signature)
+                    except OSError as exc:
+                        print(f"Không ghi nhớ được file đã xong, lần sau sẽ làm lại: {exc}", flush=True)
                 write_progress(idx, total, msg, status="running", output_files=exported_list)
             else:
                 failed_count += 1
