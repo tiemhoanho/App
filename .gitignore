@@ -1,0 +1,10 @@
+# Sinh ra khi build
+build/
+dist/
+installer_output/
+.venv/
+__pycache__/
+
+# Cau hinh ca nhan va du lieu benh nhan
+dental_batch_config.json
+*.stl
