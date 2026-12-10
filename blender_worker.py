@@ -466,6 +466,62 @@ def read_trimline(source_path):
         return []
 
 
+def remove_gum_spikes(obj, trimline):
+    """Ép phẳng các gai nhọn do lỗi lưới ở vùng lợi; trả về số gai đã xóa.
+
+    Chỉ động tới đỉnh thấp hơn đường cắt khay ít nhất 0,5 mm và cách mặt đế hơn 0,8 mm, nên răng,
+    gờ đính và đế không đổi. Không có đường cắt khay thì không làm gì.
+    """
+    if not trimline:
+        return 0
+    from mathutils.kdtree import KDTree
+    tree = KDTree(len(trimline))
+    for i, point in enumerate(trimline):
+        tree.insert(point, i)
+    tree.balance()
+
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    heights = [v.co.z for v in bm.verts]
+    low, high = min(heights), max(heights)
+    base_below = sum(z <= low + 0.5 for z in heights) >= sum(z >= high - 0.5 for z in heights)
+    up, base = (1.0, low) if base_below else (-1.0, high)
+
+    def is_spike(v):
+        if (v.co.z - base) * up < 0.8 or v.is_boundary or not v.link_faces:
+            return False
+        if (tree.find(v.co)[0].z - v.co.z) * up < 0.5:
+            return False
+        around = [e.other_vert(v).co for e in v.link_edges]
+        if (v.co - sum(around, Vector()) / len(around)).length < 0.3:
+            return False
+        # Đỉnh gai có các mặt gập ngược hơn 120 độ; góc vuông ở hai đầu hàm chỉ khoảng 90 độ
+        normals = [f.normal for f in v.link_faces]
+        return min(a.dot(b) for a in normals for b in normals) < -0.5
+
+    spikes = {v for v in bm.verts if is_spike(v)}
+    groups, pending = 0, set(spikes)
+    while pending:
+        groups += 1
+        stack = [pending.pop()]
+        while stack:
+            for edge in stack.pop().link_edges:
+                for other in edge.verts:
+                    if other in pending:
+                        pending.remove(other)
+                        stack.append(other)
+
+    for _ in range(200 if spikes else 0):
+        for v in spikes:
+            around = [e.other_vert(v).co for e in v.link_edges]
+            v.co = sum(around, Vector()) / len(around)
+    if spikes:
+        bm.to_mesh(obj.data)
+        obj.data.update()
+    bm.free()
+    return groups
+
+
 def _load_bvh(path):
     from mathutils.bvhtree import BVHTree
     clear_scene()
@@ -1022,6 +1078,7 @@ def batch_process_stl():
 
             if imported_objs:
                 obj = imported_objs[0]
+                spikes = remove_gum_spikes(obj, read_trimline(in_path))
                 warning = trim_and_smooth_arch(
                     obj=obj,
                     left_label=left_label,
@@ -1047,6 +1104,8 @@ def batch_process_stl():
                     raise RuntimeError("Không ghi đè được file đầu ra (đang bị khóa hoặc chỉ đọc)")
                 size_mb = os.path.getsize(out_path) / (1024 * 1024)
                 msg = f"[{idx}/{total}] Hoàn tất: {out_path} ({size_mb:.2f} MB)"
+                if spikes:
+                    msg += f" | Đã xóa {spikes} gai ở vùng lợi"
                 exported_list.append(out_path)
                 if warning:
                     problems.append({"file": rel_in_path, "reason": warning})

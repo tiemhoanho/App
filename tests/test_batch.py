@@ -60,13 +60,18 @@ def bounds(tris):
     return [(min(v[a] for t in tris for v in t), max(v[a] for t in tris for v in t)) for a in range(3)]
 
 
-def arch_tris(segments=80, rows=6, teeth=0.0):
+def arch_tris(segments=80, rows=6, teeth=0.0, side=(), spike=None):
     """Khối chữ U đơn giản (rộng 10 mm, cao 12 mm) thay cho mẫu hàm; teeth là độ nhấp nhô mặt nhai."""
     def ring(i):
         t = math.pi * i / segments
         cx, cy = math.cos(t), -math.sin(t)
         pts = [(cx * (15 + 10 * r / rows), cy * (25 + 10 * r / rows)) for r in range(rows + 1)]
-        return [(x, y, 0.0) for x, y in pts] + [
+        # side: các cao độ có thêm đỉnh ở mặt ngoài; spike=(vòng, cao độ, mm): kéo một đỉnh đó ra thành gai
+        outer = []
+        for z in side:
+            pull = spike[2] if spike and spike[:2] == (i, z) else 0.0
+            outer.append((pts[-1][0] + cx * pull, pts[-1][1] + cy * pull, z))
+        return [(x, y, 0.0) for x, y in pts] + outer + [
             (x, y, 12.0 + teeth * math.sin(i * 0.7) ** 2) for x, y in reversed(pts)
         ]
 
@@ -885,6 +890,50 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(self.run_app(merge=True)[0], "info", self.log)
         with open(os.path.join(self.out_dir, "A LX001", "Gop", "LX001_55.png"), "rb") as f:
             self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
+
+    SIDE = (1.5, 3.0, 4.5, 9.0, 10.5)
+    LINE = [(25 * math.cos(a / 10), -35 * math.sin(a / 10), 6.0) for a in range(32)]
+
+    def remove_spikes(self, tris, line=LINE):
+        src = os.path.join(self.in_dir, "a.stl")
+        write_stl(src, tris)
+        code = (
+            f"import sys, json; sys.path.insert(0, {ROOT!r}); sys.dont_write_bytecode = True; import bpy; "
+            f"import blender_worker as w; w.clear_scene(); bpy.ops.wm.stl_import(filepath={src!r}); "
+            f"o = bpy.context.active_object; before = [v.co.copy() for v in o.data.vertices]; "
+            f"n = w.remove_gum_spikes(o, {line!r}); "
+            f"print('OUT=' + json.dumps([n, [[list(a), list(b.co)] for a, b in zip(before, o.data.vertices) "
+            f"if (a - b.co).length > 1e-5]]))"
+        )
+        script = os.path.join(self.in_dir, "run.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(code)
+        run = subprocess.run(
+            [app_module.DEFAULT_BLENDER_EXE, "--background", "--python-exit-code", "1", "--python", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return json.loads(run.stdout.split("OUT=")[1].splitlines()[0])
+
+    def test_gum_spike_is_flattened_and_nothing_else_moves(self):
+        count, moved = self.remove_spikes(arch_tris(side=self.SIDE, spike=(40, 3.0, 4.0)))
+        self.assertEqual((count, len(moved)), (1, 1))
+        before, after = moved[0]
+        self.assertAlmostEqual(before[1], -39.0, places=3)
+        self.assertAlmostEqual(after[1], -35.0, delta=0.1)
+
+    def test_upside_down_model_is_handled(self):
+        flip = lambda v: (v[0], -v[1], -v[2])
+        tris = [tuple(map(flip, t)) for t in arch_tris(teeth=2.0, side=self.SIDE, spike=(40, 3.0, 4.0))]
+        count, moved = self.remove_spikes(tris, [flip(v) for v in self.LINE])
+        self.assertEqual((count, len(moved)), (1, 1))
+
+    def test_nothing_above_the_trimline_is_touched(self):
+        self.assertEqual(self.remove_spikes(arch_tris(side=self.SIDE, spike=(40, 9.0, 4.0))), [0, []])
+
+    def test_clean_model_and_missing_trimline_are_left_alone(self):
+        self.assertEqual(self.remove_spikes(arch_tris(side=self.SIDE)), [0, []])
+        self.assertEqual(self.remove_spikes(arch_tris(side=self.SIDE, spike=(40, 3.0, 4.0)), []), [0, []])
 
     def merge_in_blender(self, models, **options):
         """Gọi thẳng merge_models trong Blender (cần numpy của Blender)."""
