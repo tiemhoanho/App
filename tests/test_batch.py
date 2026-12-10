@@ -415,17 +415,30 @@ class MergePlanTests(unittest.TestCase):
         return [f"{case}/x/{s}/Processed_{j}_{s}.stl" for s in steps for j in jaws]
 
     def test_every_three_steps_of_each_case_become_one_file(self):
-        groups = self.plan(self.files("A LX001", range(55, 60)) + self.files("B LX002", range(55, 58)))
+        groups = self.plan(self.files("A LX001-0812", range(55, 60)) + self.files("B LX002-0912", range(55, 58)))
         self.assertEqual(
             [g["out"] for g in groups],
-            ["A LX001/Gop/LX001_55-57.stl", "A LX001/Gop/LX001_58-59.stl", "B LX002/Gop/LX002_55-57.stl"],
+            ["A LX001-0812/Gop/LX001-0812_555657.stl", "A LX001-0812/Gop/LX001-0812_5859.stl",
+             "B LX002-0912/Gop/LX002-0912_555657.stl"],
         )
         self.assertEqual([len(g["members"]) for g in groups], [6, 4, 6])
         self.assertEqual([g["error"] for g in groups], [None] * 3)
 
     def test_gap_in_steps_is_visible_in_the_name(self):
         (group,) = self.plan(self.files("A LX001", [55, 57, 58]))
-        self.assertEqual(group["out"], "A LX001/Gop/LX001_55_57_58.stl")
+        self.assertEqual(group["out"], "A LX001/Gop/LX001_555758.stl")
+
+    def test_name_uses_code_and_date_from_case_folder(self):
+        for folder, expected in (
+            ("NGUYEN A LX001-0812", "LX001-0812_0506.stl"),
+            ("NGUYEN A LX001 - 0812 gap", "LX001-0812_0506.stl"),
+            ("nguyen a lx001_0812", "LX001-0812_0506.stl"),
+            ("LX001", "LX001_0506.stl"),
+            ("NGUYEN A", "CASE_0506.stl"),
+        ):
+            with self.subTest(folder=folder):
+                (group,) = self.plan(self.files(folder, ["05", "06"]))
+                self.assertEqual(os.path.basename(group["out_path"]), expected)
 
     def test_missing_jaw_is_listed(self):
         (group,) = self.plan(self.files("A LX001", [55, 56]) + self.files("A LX001", [57], "L"))
@@ -751,7 +764,7 @@ class EndToEndTests(unittest.TestCase):
         self.make_steps([55, 56, 57])
         self.assertEqual(self.run_app(merge=True)[0], "info", self.log)
         case = os.path.join(self.out_dir, "A LX001")
-        merged = read_stl(os.path.join(case, "Gop", "LX001_55-57.stl"))
+        merged = read_stl(os.path.join(case, "Gop", "LX001_555657.stl"))
         singles = sum(
             len(read_stl(os.path.join(case, str(s), f"Processed_{j}_{s}.stl"))) for s in (55, 56, 57) for j in "UL"
         )
@@ -763,19 +776,19 @@ class EndToEndTests(unittest.TestCase):
         self.assertLessEqual(y1 - y0, 118.37)
 
         # Chạy lại khi mọi file lẻ đã xong vẫn tạo lại được file gộp.
-        os.remove(os.path.join(case, "Gop", "LX001_55-57.stl"))
+        os.remove(os.path.join(case, "Gop", "LX001_555657.stl"))
         self.assertEqual(self.run_app(merge=True)[0], "info", self.log)
         self.assertNotIn("Đang xử lý", self.log)
-        self.assertTrue(os.path.isfile(os.path.join(case, "Gop", "LX001_55-57.stl")))
+        self.assertTrue(os.path.isfile(os.path.join(case, "Gop", "LX001_555657.stl")))
 
     def test_group_with_untrimmed_model_is_not_merged(self):
         self.make_steps([55, 56])
         write_stl(os.path.join(self.in_dir, "A LX001", "57", "Processed_L_57.stl"), flat_tris())
         kind, message = self.run_app(merge=True)
         self.assertEqual(kind, "warning", self.log)
-        self.assertIn("LX001_55-57.stl", message)
+        self.assertIn("LX001_555657.stl", message)
         self.assertIn("Processed_L_57.stl", message)
-        self.assertFalse(os.path.exists(os.path.join(self.out_dir, "A LX001", "Gop", "LX001_55-57.stl")))
+        self.assertFalse(os.path.exists(os.path.join(self.out_dir, "A LX001", "Gop", "LX001_555657.stl")))
 
     def merge_in_blender(self, models, **options):
         """Gọi thẳng merge_models trong Blender (cần numpy của Blender)."""

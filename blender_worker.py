@@ -305,6 +305,12 @@ MERGE_FOLDER = "Gop"
 MERGE_GAP_MM = 3.0
 
 
+def merge_case_name(case_folder, case_code):
+    """Mã ca kèm ngày theo tên thư mục ca, ví dụ 'NGUYEN VAN A LX001-0812' -> 'LX001-0812'."""
+    match = re.search(re.escape(case_code) + r"\s*[-_]\s*(\d+)", case_folder.upper())
+    return f"{case_code}-{match.group(1)}" if match else case_code
+
+
 def plan_merges(tasks, steps_per_file):
     """Chia các file của từng ca thành nhóm steps_per_file step liên tiếp.
 
@@ -324,15 +330,13 @@ def plan_merges(tasks, steps_per_file):
     groups = []
     for (case_dir, case_code), items in cases.items():
         merge_dir = os.path.join(case_dir, MERGE_FOLDER)
+        case_name = merge_case_name(os.path.basename(case_dir), case_code)
         usable = [i for i in items if i[0] is not None and i[1] in "UL"]
         jaws = [j for j in "UL" if any(i[1] == j for i in usable)]
         steps = sorted({i[0] for i in usable})
         for start in range(0, len(steps), steps_per_file):
             chunk = steps[start:start + steps_per_file]
-            if len(chunk) > 1 and chunk[-1] - chunk[0] == len(chunk) - 1:
-                label = f"{chunk[0]:02d}-{chunk[-1]:02d}"
-            else:
-                label = "_".join(f"{s:02d}" for s in chunk)
+            label = "".join(f"{s:02d}" for s in chunk)  # 55, 56, 57 -> 555657
 
             members, missing, error = [], [], None
             for column, step in enumerate(chunk):
@@ -344,14 +348,14 @@ def plan_merges(tasks, steps_per_file):
                     elif len(found) > 1:
                         error = f"Chưa gộp: có {len(found)} file cùng là {jaw}{step}"
             groups.append({
-                "out_path": os.path.join(merge_dir, f"{case_code}_{label}.stl"),
+                "out_path": os.path.join(merge_dir, f"{case_name}_{label}.stl"),
                 "members": members, "missing": missing, "error": error,
             })
 
         unusable = [t[2] for s, j, t in items if s is None or j not in "UL"]
         if unusable:
             groups.append({
-                "out_path": os.path.join(merge_dir, f"{case_code}.stl"), "members": [], "missing": [],
+                "out_path": os.path.join(merge_dir, f"{case_name}.stl"), "members": [], "missing": [],
                 "error": "Chưa gộp vì không rõ hàm hoặc số step: " + ", ".join(unusable),
             })
     return groups

@@ -13,7 +13,7 @@ from blender_worker import discover_tasks, find_done, label_warnings, plan_merge
 
 
 # Số phiên bản duy nhất: build.ps1 đọc dòng này để đặt cho bộ cài.
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 # Chỉ tăng khi cách cắt/khắc/làm mịn thay đổi: các file đã xong sẽ được làm lại.
 PROCESSING_VERSION = "1.2.0"
