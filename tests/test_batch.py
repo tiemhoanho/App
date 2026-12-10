@@ -398,6 +398,19 @@ class PreviewTests(unittest.TestCase):
                 self.assertFalse(seen["started"] or seen["out_created"])
 
 
+class DeviationRatingTests(unittest.TestCase):
+    LIMITS = {"GOOD_MM": 0.1, "GOOD_PCT": 5.0, "BAD_MM": 0.25, "BAD_PCT": 1.0}
+
+    def test_levels(self):
+        for over_good, over_bad, expected in (
+            (0.0, 0.0, "Đạt"), (5.0, 1.0, "Đạt"), (5.1, 0.0, "Cần kiểm tra"), (2.0, 1.1, "Không đạt"),
+            (50.0, 50.0, "Không đạt"),
+        ):
+            with self.subTest(over_good=over_good, over_bad=over_bad):
+                stats = {"over_good": over_good, "over_bad": over_bad}
+                self.assertEqual(worker.rate_deviation(stats, self.LIMITS), expected)
+
+
 class MergePlanTests(unittest.TestCase):
     def plan(self, files, steps=3):
         with tempfile.TemporaryDirectory() as tmp:
@@ -532,6 +545,19 @@ class ConfigTests(unittest.TestCase):
         )
         self.assertEqual(self.with_app(lambda app: app._collect_merge_options()["ANGLE_DEG"]), 0.0)
 
+    def test_check_options_default(self):
+        self.assertEqual(
+            self.with_app(lambda app: app._collect_check_options()),
+            {"GOOD_MM": 0.1, "GOOD_PCT": 5.0, "BAD_MM": 0.25, "BAD_PCT": 1.0},
+        )
+
+    def test_bad_limit_below_good_limit_is_rejected(self):
+        def collect(app):
+            app.check_vars["BAD_MM"].set("0.05")
+            with mock.patch.object(app_module.messagebox, "showerror") as error:
+                return app._collect_check_options(), error.call_count
+        self.assertEqual(self.with_app(collect), (None, 1))
+
     def test_adding_same_folder_twice_keeps_one(self):
         def add(app):
             app.add_input_dirs(["D:/in/A"])
@@ -660,7 +686,7 @@ class EndToEndTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_app(self, worker_script=None, input_dirs=None, merge=False):
+    def run_app(self, worker_script=None, input_dirs=None, merge=False, check=None):
         """Chạy app với Blender thật, trả về các hộp thoại [(loại, nội dung)]."""
         dialogs = []
 
@@ -681,6 +707,9 @@ class EndToEndTests(unittest.TestCase):
                 app.run_headless_var.set(True)
                 app.param_vars["VOXEL_SIZE_MM"].set("0.5")
                 app.merge_enabled_var.set(merge)
+                app.check_enabled_var.set(check is not None)
+                for key, value in (check or {}).items():
+                    app.check_vars[key].set(value)
                 if worker_script:
                     app._get_worker_script_path = lambda: worker_script
                 root.after(300, lambda: click(open_dialog(root), "chạy"))
@@ -789,6 +818,73 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("LX001_555657.stl", message)
         self.assertIn("Processed_L_57.stl", message)
         self.assertFalse(os.path.exists(os.path.join(self.out_dir, "A LX001", "Gop", "LX001_555657.stl")))
+
+    def measure(self, source, processed, trimline=None):
+        src = os.path.join(self.in_dir, "Processed_L_55.stl")
+        out = os.path.join(self.in_dir, "out.stl")
+        write_stl(src, source)
+        write_stl(out, processed)
+        if trimline is not None:
+            with open(os.path.join(self.in_dir, "Trimline_L_55.pts"), "w") as f:
+                f.write("MARK\n0 0 0\n0 0 0\nEND\n" + "".join(f"{x} {y} {z} 1 2\n" for x, y, z in trimline))
+        code = (
+            f"import sys, json; sys.path.insert(0, {ROOT!r}); sys.dont_write_bytecode = True; "
+            f"import blender_worker as w; print('STATS=' + json.dumps(w.measure_deviation({src!r}, {out!r}, 0.1, 0.25)))"
+        )
+        run = subprocess.run(
+            [app_module.DEFAULT_BLENDER_EXE, "--background", "--python-exit-code", "1", "--python-expr", code],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return json.loads(run.stdout.split("STATS=")[1].splitlines()[0])
+
+    def test_unchanged_model_has_no_deviation(self):
+        stats = self.measure(arch_tris(teeth=2.0), arch_tris(teeth=2.0))
+        self.assertEqual((stats["over_good"], stats["over_bad"]), (0.0, 0.0))
+
+    def test_shaved_teeth_are_measured(self):
+        arch = arch_tris()
+        shaved = [tuple((x, y, z - 0.2 if z > 6 else z) for x, y, z in t) for t in arch]
+        stats = self.measure(arch, shaved)
+        self.assertGreater(stats["over_good"], 50)
+        self.assertEqual(stats["over_bad"], 0.0)
+
+    def test_only_the_part_above_the_trimline_counts(self):
+        arch = arch_tris()
+        line = [(20 * math.cos(a / 10), -30 * math.sin(a / 10), 6.0) for a in range(32)]
+        low = [tuple((x, y, z - 1 if z < 6 else z) for x, y, z in t) for t in arch]
+        self.assertEqual(self.measure(arch, low, line)["over_good"], 0.0)
+        flipped = lambda tris: [tuple((x, -y, -z) for x, y, z in t) for t in tris]
+        arch, low = arch_tris(teeth=2.0), [
+            tuple((x, y, z - 1 if z < 6 else z) for x, y, z in t) for t in arch_tris(teeth=2.0)]
+        self.assertEqual(
+            self.measure(flipped(arch), flipped(low), [(x, -y, -z) for x, y, z in line])["over_good"], 0.0)
+
+    def test_hidden_surfaces_inside_the_model_are_ignored(self):
+        def box(c, h):
+            v = [(c[0] + x * h, c[1] + y * h, c[2] + z * h) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+            quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+            return [(v[a], v[b], v[c_]) for a, b, c_, _ in quads] + [(v[a], v[c_], v[d]) for a, _, c_, d in quads]
+        arch = arch_tris()
+        self.assertEqual(self.measure(arch + box((0, -30, 9), 1), arch)["over_good"], 0.0)
+
+    def test_deviation_is_reported_again_when_file_is_skipped(self):
+        self.make_steps([55], "L")
+        strict = {"GOOD_MM": "0.01", "GOOD_PCT": "0", "BAD_MM": "0.02", "BAD_PCT": "0"}
+        for _ in range(2):  # lần 2 file đã xong và được bỏ qua
+            kind, message = self.run_app(check=strict, merge=True)
+            self.assertEqual(kind, "warning", self.log)
+            self.assertIn("Không đạt", message)
+        self.assertNotIn("Đang xử lý", self.log)
+        loose = {"GOOD_MM": "4", "GOOD_PCT": "5", "BAD_MM": "5", "BAD_PCT": "1"}
+        self.assertEqual(self.run_app(check=loose, merge=True)[0], "info", self.log)
+        self.assertIn("Đạt", self.log)
+
+    def test_merged_file_gets_a_preview_image(self):
+        self.make_steps([55], "L")
+        self.assertEqual(self.run_app(merge=True)[0], "info", self.log)
+        with open(os.path.join(self.out_dir, "A LX001", "Gop", "LX001_55.png"), "rb") as f:
+            self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
 
     def merge_in_blender(self, models, **options):
         """Gọi thẳng merge_models trong Blender (cần numpy của Blender)."""

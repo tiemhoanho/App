@@ -26,6 +26,8 @@ SKIP_DONE = os.environ.get("DENTAL_SKIP_DONE", "0") == "1"
 RUN_SETTINGS = json.loads(os.environ.get("DENTAL_RUN_SETTINGS") or "{}")
 # Tùy chọn gộp nhiều step thành một file để in; rỗng là không gộp
 MERGE_OPTIONS = json.loads(os.environ.get("DENTAL_MERGE_OPTIONS") or "{}")
+# Ngưỡng đo độ lệch so với file gốc; rỗng là không đo
+CHECK_OPTIONS = json.loads(os.environ.get("DENTAL_CHECK_OPTIONS") or "{}")
 OPEN_SCULPT_UI = os.environ.get("DENTAL_OPEN_SCULPT_UI", "1") == "1"
 
 
@@ -444,6 +446,158 @@ def merge_models(placed, out_path, options):
     return None
 
 
+def rate_deviation(stats, limits):
+    if stats["over_bad"] > limits["BAD_PCT"]:
+        return "Không đạt"
+    if stats["over_good"] > limits["GOOD_PCT"]:
+        return "Cần kiểm tra"
+    return "Đạt"
+
+
+def read_trimline(source_path):
+    """Các điểm của đường cắt khay đi kèm file Processed_*.stl, rỗng nếu không có."""
+    folder, name = os.path.split(source_path)
+    stem = re.sub("processed", "Trimline", os.path.splitext(name)[0], flags=re.IGNORECASE)
+    try:
+        with open(os.path.join(folder, stem + ".pts"), "r", encoding="utf-8", errors="replace") as f:
+            rows = [line.split() for line in f.read().split("END", 1)[-1].splitlines()]
+        return [tuple(float(x) for x in row[:3]) for row in rows if len(row) >= 3]
+    except (OSError, ValueError):
+        return []
+
+
+def _load_bvh(path):
+    from mathutils.bvhtree import BVHTree
+    clear_scene()
+    bpy.ops.wm.stl_import(filepath=path)
+    obj = next(o for o in bpy.context.scene.objects if o.type == 'MESH')
+    bpy.context.view_layer.update()
+    return obj, BVHTree.FromObject(obj, bpy.context.evaluated_depsgraph_get())
+
+
+def _is_inside(bvh, point):
+    """Điểm nằm trong khối đặc? Đếm số lần tia đi ra trừ đi vào, lấy đa số của 3 hướng."""
+    votes = 0
+    for direction in ((0.31, 0.22, 0.93), (-0.43, 0.57, 0.70), (0.52, -0.61, 0.60)):
+        ray = Vector(direction).normalized()
+        origin, crossings = point.copy(), 0
+        for _ in range(100):
+            hit, normal, _index, _distance = bvh.ray_cast(origin, ray)
+            if hit is None:
+                break
+            crossings += 1 if normal.dot(ray) > 0 else -1
+            origin = hit + ray * 1e-4
+        votes += crossings > 0
+    return votes >= 2
+
+
+def measure_deviation(source_path, processed_path, good_mm, bad_mm):
+    """Phần trăm số điểm trên file gốc lệch quá good_mm và bad_mm so với mẫu đã xử lý.
+
+    Chỉ tính phần khay ôm (phía răng của đường cắt khay; không có Trimline thì lấy từ 45% chiều cao).
+    Mặt khuất do các răng lồng vào nhau bên trong lưới gốc không được tính.
+    """
+    from mathutils.kdtree import KDTree
+
+    _processed, processed_bvh = _load_bvh(processed_path)
+    source, source_bvh = _load_bvh(source_path)
+    vertices = source.data.vertices
+    heights = [v.co.z for v in vertices]
+    low, high = min(heights), max(heights)
+    base_below = sum(z <= low + 0.5 for z in heights) >= sum(z >= high - 0.5 for z in heights)
+    up = 1.0 if base_below else -1.0
+
+    trimline = read_trimline(source_path)
+    if trimline:
+        tree = KDTree(len(trimline))
+        for i, point in enumerate(trimline):
+            tree.insert(point, i)
+        tree.balance()
+        covered = [v for v in vertices if v.co.z * up >= tree.find(v.co)[0].z * up]
+    else:
+        limit = low + 0.45 * (high - low) if base_below else high - 0.45 * (high - low)
+        covered = [v for v in vertices if v.co.z * up >= limit * up]
+
+    count = len(covered)
+    over_good = over_bad = 0
+    for v in covered:
+        distance = processed_bvh.find_nearest(v.co)[3]
+        if distance <= good_mm:
+            continue
+        if _is_inside(source_bvh, v.co + v.normal * 0.02):
+            count -= 1
+            continue
+        over_good += 1
+        over_bad += distance > bad_mm
+    if count <= 0:
+        raise ValueError("không có điểm nào để đo")
+    return {
+        "over_good": 100.0 * over_good / count,
+        "over_bad": 100.0 * over_bad / count,
+        "has_trimline": bool(trimline),
+    }
+
+
+def check_deviation(task):
+    """Đo một file; trả về (dòng ghi log, lý do cần xem lại hoặc None, xếp loại)."""
+    try:
+        stats = measure_deviation(task[0], task[1], CHECK_OPTIONS["GOOD_MM"], CHECK_OPTIONS["BAD_MM"])
+    except Exception as exc:
+        reason = f"Không đo được độ lệch: {exc}"
+        return reason, reason, "Không đo được"
+    rating = rate_deviation(stats, CHECK_OPTIONS)
+    text = (
+        f"Độ lệch: {rating} ({stats['over_good']:.1f}% điểm lệch quá {CHECK_OPTIONS['GOOD_MM']:g} mm, "
+        f"{stats['over_bad']:.1f}% quá {CHECK_OPTIONS['BAD_MM']:g} mm)"
+    )
+    if not stats["has_trimline"]:
+        text += " - không có file Trimline, đo theo chiều cao"
+    return text, None if rating == "Đạt" else text, rating
+
+
+def render_preview(stl_path, image_path, angle_deg):
+    """Ảnh xem nhanh: phía trên là mặt răng, phía dưới là mặt đế có chữ khắc (cùng thứ tự cột)."""
+    clear_scene()
+    bpy.ops.wm.stl_import(filepath=stl_path)
+    top = next(o for o in bpy.context.scene.objects if o.type == 'MESH')
+    base = top.copy()
+    scene = bpy.context.scene
+    scene.collection.objects.link(base)
+    # Bỏ góc nghiêng rồi lật quanh trục X để mặt đế hướng thẳng lên camera
+    base.rotation_euler = (math.pi + math.radians(angle_deg), 0.0, 0.0)
+    bpy.context.view_layer.update()
+
+    def box(obj):
+        corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+        return [(min(c[i] for c in corners), max(c[i] for c in corners)) for i in range(3)]
+
+    base.location.y += box(top)[1][0] - 8.0 - box(base)[1][1]
+    bpy.context.view_layer.update()
+    boxes = (box(top), box(base))
+    (x0, x1), (y0, y1), (_, z1) = [(min(b[i][0] for b in boxes), max(b[i][1] for b in boxes)) for i in range(3)]
+    width, height = x1 - x0 + 10.0, y1 - y0 + 10.0
+
+    camera_data = bpy.data.cameras.new("Preview")
+    camera = bpy.data.objects.new("Preview", camera_data)
+    scene.collection.objects.link(camera)
+    camera_data.type = 'ORTHO'
+    camera_data.ortho_scale = max(width, height)
+    camera_data.clip_end = 2000.0
+    camera.location = ((x0 + x1) / 2, (y0 + y1) / 2, z1 + 500.0)
+    scene.camera = camera
+
+    scale = 1800.0 / max(width, height)
+    scene.render.resolution_x, scene.render.resolution_y = int(width * scale), int(height * scale)
+    scene.render.resolution_percentage = 100
+    scene.render.engine = 'BLENDER_WORKBENCH'
+    scene.display.shading.light = 'STUDIO'
+    scene.display.shading.show_cavity = True
+    scene.display.shading.cavity_type = 'BOTH'
+    scene.render.image_settings.file_format = 'PNG'
+    scene.render.filepath = image_path
+    bpy.ops.render.render(write_still=True)
+
+
 def create_3d_text_cutter(text_str, center_xy, local_base_z, occlusal_dir, molar_dir, max_width, text_size=5.0, depth=0.35):
     if not text_str:
         return None
@@ -834,7 +988,9 @@ def batch_process_stl():
     if DONE_FILE and SKIP_DONE:
         done = find_done(tasks, DONE_FILE, RUN_SETTINGS)
         tasks = [t for t in tasks if t[1] not in done]
-    total = len(tasks) + len(groups)
+    # File bỏ qua vẫn được đo lại, vì có thể đã chỉnh tay hoặc đổi ngưỡng
+    skipped = [t for t in all_tasks if t not in tasks] if CHECK_OPTIONS else []
+    total = len(tasks) + len(skipped) + len(groups)
 
     if total == 0:
         write_progress(0, 0, "Không có file 'Processed' .stl nào cần xử lý!", status="error")
@@ -845,6 +1001,7 @@ def batch_process_stl():
     failed_count = 0
     problems = []
     good_outputs = set()
+    ratings = {}
 
     for idx, task in enumerate(tasks, 1):
         in_path, out_path, filename, left_label, right_label, base = task
@@ -901,6 +1058,11 @@ def batch_process_stl():
                             mark_done(DONE_FILE, task, signature)
                     except OSError as exc:
                         print(f"Không ghi nhớ được file đã xong, lần sau sẽ làm lại: {exc}", flush=True)
+                    if CHECK_OPTIONS:
+                        text, reason, ratings[out_path] = check_deviation(task)
+                        msg += f" | {text}"
+                        if reason:
+                            problems.append({"file": rel_in_path, "reason": reason})
                 write_progress(idx, total, msg, status="running", output_files=exported_list)
             else:
                 failed_count += 1
@@ -911,9 +1073,16 @@ def batch_process_stl():
             problems.append({"file": rel_in_path, "reason": f"Lỗi: {str(item_err).strip()}"})
             write_progress(idx, total, f"[{idx}/{total}] Lỗi file {filename}: {item_err}", status="running", output_files=exported_list)
 
+    for idx, task in enumerate(skipped, len(tasks) + 1):
+        text, reason, ratings[task[1]] = check_deviation(task)
+        if reason:
+            rel_in_path = os.path.relpath(task[0], os.path.dirname(os.path.abspath(task[5])))
+            problems.append({"file": rel_in_path, "reason": reason})
+        write_progress(idx, total, f"[{idx}/{total}] Đã xong từ trước: {task[2]} | {text}", output_files=exported_list)
+
     if groups and DONE_FILE and SKIP_DONE:
         good_outputs |= find_done(all_tasks, DONE_FILE, RUN_SETTINGS)
-    for idx, group in enumerate(groups, len(tasks) + 1):
+    for idx, group in enumerate(groups, len(tasks) + len(skipped) + 1):
         name = os.path.relpath(group["out_path"], OUTPUT_FOLDER)
         write_progress(idx - 1, total, f"[{idx}/{total}] Đang gộp: {name}", output_files=exported_list)
         bad = [t[2] for t, _, _ in group["members"] if t[1] not in good_outputs]
@@ -925,6 +1094,17 @@ def batch_process_stl():
                 created = True
             except Exception as merge_err:
                 reason = f"Lỗi khi gộp: {merge_err}"
+        if created:
+            image_path = os.path.splitext(group["out_path"])[0] + ".png"
+            try:
+                if os.path.exists(image_path):  # không để ảnh cũ đi kèm file gộp mới
+                    os.remove(image_path)
+                render_preview(group["out_path"], image_path, MERGE_OPTIONS["ANGLE_DEG"])
+            except Exception as image_err:
+                print(f"Không tạo được ảnh xem nhanh: {image_err}", flush=True)
+            failed = [t[2] for t, _, _ in group["members"] if ratings.get(t[1]) == "Không đạt"]
+            if failed:
+                reason = "; ".join(filter(None, [reason, "Đã gộp nhưng có file không đạt độ lệch: " + ", ".join(failed)]))
         if reason:
             failed_count += not created
             # File gộp của lần chạy trước không còn khớp với các file lẻ
