@@ -466,14 +466,17 @@ def read_trimline(source_path):
         return []
 
 
-def remove_gum_spikes(obj, trimline):
-    """Ép phẳng các gai nhọn do lỗi lưới ở vùng lợi; trả về số gai đã xóa.
+# Phần chiều cao tính từ đế được coi là lợi khi làm mịn và khi xóa gai
+GUM_HEIGHT_RATIO = 0.42
 
-    Chỉ động tới đỉnh thấp hơn đường cắt khay ít nhất 0,5 mm và cách mặt đế hơn 0,8 mm, nên răng,
-    gờ đính và đế không đổi. Không có đường cắt khay thì không làm gì.
+
+def remove_gum_spikes(obj, trimline):
+    """Ép phẳng các gai nhọn do lỗi lưới ở vùng lợi; trả về (số gai đã xóa, số gai để lại ở vùng răng).
+
+    Dưới đường cắt khay, gai nhô từ 0,3 mm đã bị xóa. Phía trên đường cắt, khay ôm cả lợi lẫn răng nên chỉ xóa
+    gai nhô từ 1 mm nằm trong vùng lợi: răng và gờ đính có lưới mịn, chỗ gập ở đó không nhô tới mức này.
+    Gai lớn ở cao độ của răng chỉ được đếm để cảnh báo.
     """
-    if not trimline:
-        return 0
     from mathutils.kdtree import KDTree
     tree = KDTree(len(trimline))
     for i, point in enumerate(trimline):
@@ -487,29 +490,24 @@ def remove_gum_spikes(obj, trimline):
     base_below = sum(z <= low + 0.5 for z in heights) >= sum(z >= high - 0.5 for z in heights)
     up, base = (1.0, low) if base_below else (-1.0, high)
 
+    def below_trimline(v):
+        return bool(trimline) and (tree.find(v.co)[0].z - v.co.z) * up >= 0.5
+
     def is_spike(v):
         if (v.co.z - base) * up < 0.8 or v.is_boundary or not v.link_faces:
             return False
-        if (tree.find(v.co)[0].z - v.co.z) * up < 0.5:
-            return False
         around = [e.other_vert(v).co for e in v.link_edges]
-        if (v.co - sum(around, Vector()) / len(around)).length < 0.3:
+        height = (v.co - sum(around, Vector()) / len(around)).length
+        if height < 0.3 or (height < 1.0 and not below_trimline(v)):
             return False
         # Đỉnh gai có các mặt gập ngược hơn 120 độ; góc vuông ở hai đầu hàm chỉ khoảng 90 độ
         normals = [f.normal for f in v.link_faces]
         return min(a.dot(b) for a in normals for b in normals) < -0.5
 
-    spikes = {v for v in bm.verts if is_spike(v)}
-    groups, pending = 0, set(spikes)
-    while pending:
-        groups += 1
-        stack = [pending.pop()]
-        while stack:
-            for edge in stack.pop().link_edges:
-                for other in edge.verts:
-                    if other in pending:
-                        pending.remove(other)
-                        stack.append(other)
+    found = {v for v in bm.verts if is_spike(v)}
+    gum_height = GUM_HEIGHT_RATIO * (high - low)
+    spikes = {v for v in found if (v.co.z - base) * up <= gum_height or below_trimline(v)}
+    fixed, left = len(_islands(spikes)), len(_islands(found - spikes))
 
     for _ in range(200 if spikes else 0):
         for v in spikes:
@@ -519,7 +517,39 @@ def remove_gum_spikes(obj, trimline):
         bm.to_mesh(obj.data)
         obj.data.update()
     bm.free()
+    return fixed, left
+
+
+def _islands(verts):
+    """Chia tập đỉnh thành các nhóm nối với nhau bằng cạnh."""
+    pending, groups = set(verts), []
+    while pending:
+        group = [pending.pop()]
+        for v in group:  # danh sách dài thêm trong lúc duyệt
+            for edge in v.link_edges:
+                other = edge.other_vert(v)
+                if other in pending:
+                    pending.remove(other)
+                    group.append(other)
+        groups.append(group)
     return groups
+
+
+def remove_fragments(obj, max_size=0.5):
+    """Xóa các mảnh lưới rời nhỏ hơn max_size mm, trả về số mảnh. Mảnh lớn hơn có thể là chi tiết thật nên giữ lại."""
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    tiny = []
+    for group in _islands(bm.verts):
+        sizes = [max(v.co[i] for v in group) - min(v.co[i] for v in group) for i in range(3)]
+        if max(sizes) < max_size:
+            tiny.append(group)
+    if tiny:
+        bmesh.ops.delete(bm, geom=[v for group in tiny for v in group], context='VERTS')
+        bm.to_mesh(obj.data)
+        obj.data.update()
+    bm.free()
+    return len(tiny)
 
 
 def _load_bvh(path):
@@ -977,8 +1007,8 @@ def trim_and_smooth_arch(
             bpy.ops.mesh.select_all(action='DESELECT')
 
             bm = bmesh.from_edit_mesh(obj.data)
-            gum_z_low = min_z + 0.8 if occlusal_dir > 0 else max_z - z_span * 0.42
-            gum_z_high = min_z + z_span * 0.42 if occlusal_dir > 0 else max_z - 0.8
+            gum_z_low = min_z + 0.8 if occlusal_dir > 0 else max_z - z_span * GUM_HEIGHT_RATIO
+            gum_z_high = min_z + z_span * GUM_HEIGHT_RATIO if occlusal_dir > 0 else max_z - 0.8
 
             for v in bm.verts:
                 v_world = obj.matrix_world @ v.co
@@ -1009,6 +1039,8 @@ def trim_and_smooth_arch(
             dec_mod.use_collapse_triangulate = True
             bpy.context.view_layer.objects.active = obj
             bpy.ops.object.modifier_apply(modifier=dec_mod.name)
+
+    remove_fragments(obj)
 
     if len(cut_centers) < 2:
         return f"Chỉ cắt được {len(cut_centers)}/2 bên, chưa khắc mã"
@@ -1078,7 +1110,7 @@ def batch_process_stl():
 
             if imported_objs:
                 obj = imported_objs[0]
-                spikes = remove_gum_spikes(obj, read_trimline(in_path))
+                spikes, spikes_left = remove_gum_spikes(obj, read_trimline(in_path))
                 warning = trim_and_smooth_arch(
                     obj=obj,
                     left_label=left_label,
@@ -1112,6 +1144,10 @@ def batch_process_stl():
                     msg = f"[{idx}/{total}] CẦN KIỂM TRA: {out_path} - {warning}"
                 else:
                     good_outputs.add(out_path)
+                    reasons = []
+                    if spikes_left:
+                        reasons.append(f"Có {spikes_left} gai ở vùng răng, tool không tự sửa: cần xem lại mẫu")
+                        msg += f" | {reasons[0]}"
                     try:
                         if DONE_FILE:
                             mark_done(DONE_FILE, task, signature)
@@ -1121,7 +1157,9 @@ def batch_process_stl():
                         text, reason, ratings[out_path] = check_deviation(task)
                         msg += f" | {text}"
                         if reason:
-                            problems.append({"file": rel_in_path, "reason": reason})
+                            reasons.append(reason)
+                    if reasons:
+                        problems.append({"file": rel_in_path, "reason": "; ".join(reasons)})
                 write_progress(idx, total, msg, status="running", output_files=exported_list)
             else:
                 failed_count += 1

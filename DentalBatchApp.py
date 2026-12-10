@@ -13,10 +13,10 @@ from blender_worker import discover_tasks, find_done, label_warnings, plan_merge
 
 
 # Số phiên bản duy nhất: build.ps1 đọc dòng này để đặt cho bộ cài.
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 
 # Chỉ tăng khi cách cắt/khắc/làm mịn thay đổi: các file đã xong sẽ được làm lại.
-PROCESSING_VERSION = "1.5.0"
+PROCESSING_VERSION = "1.5.1"
 
 DEFAULT_BLENDER_EXE = r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe"
 

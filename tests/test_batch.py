@@ -916,8 +916,8 @@ class EndToEndTests(unittest.TestCase):
         return json.loads(run.stdout.split("OUT=")[1].splitlines()[0])
 
     def test_gum_spike_is_flattened_and_nothing_else_moves(self):
-        count, moved = self.remove_spikes(arch_tris(side=self.SIDE, spike=(40, 3.0, 4.0)))
-        self.assertEqual((count, len(moved)), (1, 1))
+        (fixed, left), moved = self.remove_spikes(arch_tris(side=self.SIDE, spike=(40, 3.0, 4.0)))
+        self.assertEqual((fixed, left, len(moved)), (1, 0, 1))
         before, after = moved[0]
         self.assertAlmostEqual(before[1], -39.0, places=3)
         self.assertAlmostEqual(after[1], -35.0, delta=0.1)
@@ -925,15 +925,55 @@ class EndToEndTests(unittest.TestCase):
     def test_upside_down_model_is_handled(self):
         flip = lambda v: (v[0], -v[1], -v[2])
         tris = [tuple(map(flip, t)) for t in arch_tris(teeth=2.0, side=self.SIDE, spike=(40, 3.0, 4.0))]
-        count, moved = self.remove_spikes(tris, [flip(v) for v in self.LINE])
-        self.assertEqual((count, len(moved)), (1, 1))
+        low_line = [(x, y, 1.5) for x, y, _ in self.LINE]
+        for line in (self.LINE, low_line):
+            count, moved = self.remove_spikes(tris, [flip(v) for v in line])
+            self.assertEqual((count, len(moved)), ([1, 0], 1))
 
-    def test_nothing_above_the_trimline_is_touched(self):
-        self.assertEqual(self.remove_spikes(arch_tris(side=self.SIDE, spike=(40, 9.0, 4.0))), [0, []])
+    def test_gum_spike_above_a_low_trimline_is_flattened(self):
+        # Đường cắt hạ thấp để cắt tay: gai trên lợi nằm trong phần khay ôm
+        low_line = [(x, y, 1.5) for x, y, _ in self.LINE]
+        count, moved = self.remove_spikes(arch_tris(side=self.SIDE, spike=(40, 4.5, 4.0)), low_line)
+        self.assertEqual((count, len(moved)), ([1, 0], 1))
 
-    def test_clean_model_and_missing_trimline_are_left_alone(self):
-        self.assertEqual(self.remove_spikes(arch_tris(side=self.SIDE)), [0, []])
-        self.assertEqual(self.remove_spikes(arch_tris(side=self.SIDE, spike=(40, 3.0, 4.0)), []), [0, []])
+    def test_spike_at_tooth_height_is_reported_but_not_touched(self):
+        self.assertEqual(self.remove_spikes(arch_tris(side=self.SIDE, spike=(40, 9.0, 4.0))), [[0, 1], []])
+
+        write_stl(
+            os.path.join(self.in_dir, "A LX001", "55", "Processed_L_55.stl"),
+            arch_tris(side=self.SIDE, spike=(40, 9.0, 4.0)),
+        )
+        kind, message = self.run_app()
+        self.assertEqual(kind, "warning", self.log)
+        self.assertIn("gai", message)
+
+    def test_clean_model_is_left_alone(self):
+        self.assertEqual(self.remove_spikes(arch_tris(side=self.SIDE)), [[0, 0], []])
+
+    def test_missing_trimline_still_removes_large_gum_spike(self):
+        count, moved = self.remove_spikes(arch_tris(side=self.SIDE, spike=(40, 3.0, 4.0)), [])
+        self.assertEqual((count, len(moved)), ([1, 0], 1))
+
+    def test_only_tiny_loose_fragments_are_removed(self):
+        def tetra(x, size):
+            a, b, c, d = (x, 0, 5), (x + size, 0, 5), (x, size, 5), (x, 0, 5 + size)
+            return [(a, c, b), (a, b, d), (a, d, c), (b, c, d)]
+        arch = arch_tris()
+        src = os.path.join(self.in_dir, "a.stl")
+        # 2 mm có thể là gờ đính bị rời: không được tự xóa
+        write_stl(src, arch + tetra(0, 0.01) + tetra(5, 2.0))
+        code = (
+            f"import sys; sys.path.insert(0, {ROOT!r}); sys.dont_write_bytecode = True; import bpy; "
+            f"import blender_worker as w; w.clear_scene(); bpy.ops.wm.stl_import(filepath={src!r}); "
+            f"o = bpy.context.active_object; o.data.vertices.add(1); n = w.remove_fragments(o); "
+            f"print('OUT=', n, len(o.data.polygons))"
+        )
+        run = subprocess.run(
+            [app_module.DEFAULT_BLENDER_EXE, "--background", "--python-exit-code", "1", "--python-expr", code],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn(f"OUT= 2 {len(arch) + 4}", run.stdout)  # mảnh 0,01 mm và đỉnh lẻ
 
     def merge_in_blender(self, models, **options):
         """Gọi thẳng merge_models trong Blender (cần numpy của Blender)."""

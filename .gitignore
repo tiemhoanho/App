@@ -8,3 +8,7 @@ __pycache__/
 # Cau hinh ca nhan va du lieu benh nhan
 dental_batch_config.json
 *.stl
+
+# Tài liệu có thể chứa tên bệnh nhân, không đưa lên kho công khai
+docs/
+*.docx
