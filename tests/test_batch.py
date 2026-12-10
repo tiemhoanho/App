@@ -327,6 +327,10 @@ class ConfigTests(unittest.TestCase):
         )
         self.assertEqual(self.with_app(lambda app: app.presets["Ca khó"]["TEXT_SIZE_MM"]), "7.5")
 
+    def test_window_title_shows_version(self):
+        self.assertRegex(app_module.APP_VERSION, r"^\d+\.\d+\.\d+$")
+        self.assertIn(app_module.APP_VERSION, self.with_app(lambda app: app.root.title()))
+
     def write_config(self, cfg):
         folder = os.path.join(self.appdata, "Dental STL Batch Processor")
         os.makedirs(folder)

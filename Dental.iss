@@ -1,5 +1,8 @@
 #define MyAppName "Dental STL Batch Processor"
-#define MyAppVersion "1.0"
+; build.ps1 passes the version from DentalBatchApp.py
+#ifndef MyAppVersion
+  #error Run build.ps1 instead of compiling this script directly
+#endif
 #define MyAppPublisher "AI LingOral"
 #define MyAppExeName "DentalSTLBatchProcessor.exe"
 
@@ -11,7 +14,7 @@ AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
-OutputDir=D:\App\installer_output
+OutputDir=installer_output
 OutputBaseFilename=DentalSTLBatchProcessor_Setup
 Compression=lzma
 SolidCompression=yes
@@ -21,7 +24,7 @@ WizardStyle=modern
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "D:\App\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

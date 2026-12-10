@@ -12,6 +12,9 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 from blender_worker import discover_tasks, label_warnings
 
 
+# Số phiên bản duy nhất: build.ps1 đọc dòng này để đặt cho bộ cài.
+APP_VERSION = "1.1.0"
+
 DEFAULT_BLENDER_EXE = r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe"
 
 DEFAULT_PARAMS = {
@@ -30,7 +33,7 @@ PRESET_DEFAULT_KEY = "Mặc định"
 class DentalBatchApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Dental STL Batch Processor (Blender 5.2)")
+        self.root.title(f"Dental STL Batch Processor {APP_VERSION} (Blender 5.2)")
         self.root.geometry("860x780")
         self.root.minsize(760, 700)
 
