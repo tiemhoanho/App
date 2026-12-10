@@ -24,6 +24,8 @@ PROGRESS_FILE = os.environ.get("DENTAL_PROGRESS_FILE", "")
 DONE_FILE = os.environ.get("DENTAL_DONE_FILE", "")
 SKIP_DONE = os.environ.get("DENTAL_SKIP_DONE", "0") == "1"
 RUN_SETTINGS = json.loads(os.environ.get("DENTAL_RUN_SETTINGS") or "{}")
+# Tùy chọn gộp nhiều step thành một file để in; rỗng là không gộp
+MERGE_OPTIONS = json.loads(os.environ.get("DENTAL_MERGE_OPTIONS") or "{}")
 OPEN_SCULPT_UI = os.environ.get("DENTAL_OPEN_SCULPT_UI", "1") == "1"
 
 
@@ -297,6 +299,145 @@ def find_done(tasks, done_file, settings):
         except OSError:
             pass
     return done
+
+
+MERGE_FOLDER = "Gop"
+MERGE_GAP_MM = 3.0
+
+
+def plan_merges(tasks, steps_per_file):
+    """Chia các file của từng ca thành nhóm steps_per_file step liên tiếp.
+
+    Mỗi nhóm: out_path, members [(task, cột, hàng)], missing (hàm bị thiếu), error (lý do không gộp được).
+    """
+    cases = {}
+    for task in tasks:
+        out_dir = os.path.dirname(task[1])
+        step_folder = os.path.basename(out_dir)
+        has_step_folder = bool(re.fullmatch(r"\d{2}", step_folder))
+        case_dir = os.path.dirname(out_dir) if has_step_folder else out_dir
+
+        numbered = JAW_WITH_NUMBER.search(os.path.splitext(task[2])[0].upper())
+        step = int(numbered.group(2)) if numbered else int(step_folder) if has_step_folder else None
+        cases.setdefault((case_dir, task[3]), []).append((step, task[4][0], task))
+
+    groups = []
+    for (case_dir, case_code), items in cases.items():
+        merge_dir = os.path.join(case_dir, MERGE_FOLDER)
+        usable = [i for i in items if i[0] is not None and i[1] in "UL"]
+        jaws = [j for j in "UL" if any(i[1] == j for i in usable)]
+        steps = sorted({i[0] for i in usable})
+        for start in range(0, len(steps), steps_per_file):
+            chunk = steps[start:start + steps_per_file]
+            if len(chunk) > 1 and chunk[-1] - chunk[0] == len(chunk) - 1:
+                label = f"{chunk[0]:02d}-{chunk[-1]:02d}"
+            else:
+                label = "_".join(f"{s:02d}" for s in chunk)
+
+            members, missing, error = [], [], None
+            for column, step in enumerate(chunk):
+                for row, jaw in enumerate(jaws):
+                    found = [t for s, j, t in usable if (s, j) == (step, jaw)]
+                    members.extend((t, column, row) for t in found)
+                    if not found:
+                        missing.append(f"{jaw}{step}")
+                    elif len(found) > 1:
+                        error = f"Chưa gộp: có {len(found)} file cùng là {jaw}{step}"
+            groups.append({
+                "out_path": os.path.join(merge_dir, f"{case_code}_{label}.stl"),
+                "members": members, "missing": missing, "error": error,
+            })
+
+        unusable = [t[2] for s, j, t in items if s is None or j not in "UL"]
+        if unusable:
+            groups.append({
+                "out_path": os.path.join(merge_dir, f"{case_code}.stl"), "members": [], "missing": [],
+                "error": "Chưa gộp vì không rõ hàm hoặc số step: " + ", ".join(unusable),
+            })
+    return groups
+
+
+def merge_models(placed, out_path, options):
+    """Xếp các file STL [(đường dẫn, cột, hàng)] lên bàn in và ghi thành một file.
+
+    Mọi mẫu được xoay về cùng hướng (đế xuống dưới, răng cửa phía trước), nghiêng cho răng cửa
+    ở phía cao rồi nâng lên. Trả về cảnh báo nếu vượt khổ in, ngược lại None.
+    """
+    import numpy as np  # có sẵn trong Blender; giao diện không dùng tới hàm này
+
+    record = np.dtype([("normal", "<f4", 3), ("verts", "<f4", (3, 3)), ("attr", "<u2")])
+    angle = math.radians(options["ANGLE_DEG"])
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+    # Quay quanh trục X: phía trước (y nhỏ) được nâng lên
+    tilt = np.array([[1, 0, 0], [0, cos_a, sin_a], [0, -sin_a, cos_a]])
+
+    models = []
+    for path, column, row in placed:
+        with open(path, "rb") as f:
+            f.seek(80)
+            count = int(np.fromfile(f, "<u4", 1)[0])
+            tris = np.fromfile(f, record, count)
+        if count == 0 or len(tris) != count:
+            raise ValueError(f"File STL hỏng: {os.path.basename(path)}")
+        verts = tris["verts"].astype(np.float64)
+
+        # Mặt phẳng đế là phía có nhiều đỉnh nằm sát biên hơn, giống lúc cắt đế
+        z = verts[:, :, 2]
+        turn = np.eye(3)
+        if np.count_nonzero(z <= z.min() + 0.5) < np.count_nonzero(z >= z.max() - 0.5):
+            turn = np.diag([1.0, -1.0, -1.0])
+        verts = verts @ turn.T
+
+        normals = np.cross(verts[:, 1] - verts[:, 0], verts[:, 2] - verts[:, 0])
+        lengths = np.linalg.norm(normals, axis=1)
+        centers = verts.mean(axis=1)
+        z_min, z_max = verts[:, :, 2].min(), verts[:, :, 2].max()
+        crown = centers[(normals[:, 2] > 0.65 * lengths) & (centers[:, 2] >= z_min + 0.45 * (z_max - z_min))]
+        if len(crown) == 0:
+            raise ValueError(f"Không nhận ra mặt nhai: {os.path.basename(path)}")
+        x_mid = (crown[:, 0].min() + crown[:, 0].max()) / 2
+        y_min, y_max = crown[:, 1].min(), crown[:, 1].max()
+        middle = crown[np.abs(crown[:, 0] - x_mid) < 4.0]
+        if len(middle) and middle[:, 1].mean() > (y_min + y_max) / 2:
+            half_turn = np.diag([-1.0, -1.0, 1.0])
+            verts, turn = verts @ half_turn.T, half_turn @ turn
+
+        verts = verts @ tilt.T
+        tris["normal"] = tris["normal"] @ (tilt @ turn).T
+        low, high = verts.min(axis=(0, 1)), verts.max(axis=(0, 1))
+        lift = options["LIFT_MM"] if options["ANGLE_DEG"] > 0 else 0.0
+        verts -= [(low[0] + high[0]) / 2, (low[1] + high[1]) / 2, low[2] - lift]
+        models.append((tris, verts, high - low, column, row))
+
+    cell_w = max(m[2][0] for m in models) + MERGE_GAP_MM
+    cell_d = max(m[2][1] for m in models) + MERGE_GAP_MM
+    # Nhiều step hơn bề rộng bàn in thì xuống hàng
+    per_row = max(1, int((options["PLATE_W_MM"] + MERGE_GAP_MM) // cell_w))
+    rows = max(m[4] for m in models) + 1
+    for _tris, verts, _size, column, row in models:
+        verts += [(column % per_row) * cell_w, -(row + rows * (column // per_row)) * cell_d, 0.0]
+
+    low = np.min([m[1].min(axis=(0, 1)) for m in models], axis=0)
+    high = np.max([m[1].max(axis=(0, 1)) for m in models], axis=0)
+    shift = [(low[0] + high[0]) / 2, (low[1] + high[1]) / 2, 0.0]
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    tmp_path = out_path + ".tmp"
+    with open(tmp_path, "wb") as f:
+        f.write(b"Dental STL Batch Processor".ljust(80, b" "))
+        f.write(np.array([sum(len(m[0]) for m in models)], "<u4").tobytes())
+        for tris, verts, _size, _column, _row in models:
+            tris["verts"] = verts - shift
+            f.write(tris.tobytes())
+    os.replace(tmp_path, out_path)
+
+    width, depth = high[0] - low[0], high[1] - low[1]
+    if width > options["PLATE_W_MM"] or depth > options["PLATE_D_MM"]:
+        return (
+            f"Vượt khổ in: cần {width:.0f} x {depth:.0f} mm, "
+            f"bàn in {options['PLATE_W_MM']:.0f} x {options['PLATE_D_MM']:.0f} mm"
+        )
+    return None
 
 
 def create_3d_text_cutter(text_str, center_xy, local_base_z, occlusal_dir, molar_dir, max_width, text_size=5.0, depth=0.35):
@@ -684,19 +825,22 @@ def attach_script_to_text_editor_and_sculpt(script_path):
 def batch_process_stl():
     os.makedirs(OUTPUT_FOLDER, exist_ok=True)
     tasks = discover_tasks(INPUT_FOLDERS, OUTPUT_FOLDER)
+    all_tasks = tasks
+    groups = plan_merges(tasks, MERGE_OPTIONS["STEPS"]) if MERGE_OPTIONS else []
     if DONE_FILE and SKIP_DONE:
         done = find_done(tasks, DONE_FILE, RUN_SETTINGS)
         tasks = [t for t in tasks if t[1] not in done]
-    total = len(tasks)
+    total = len(tasks) + len(groups)
 
     if total == 0:
         write_progress(0, 0, "Không có file 'Processed' .stl nào cần xử lý!", status="error")
         return
 
-    write_progress(0, total, f"Có {total} file STL cần xử lý. Bắt đầu...", status="running")
+    write_progress(0, total, f"Có {len(tasks)} file STL cần xử lý, {len(groups)} file cần gộp. Bắt đầu...", status="running")
     exported_list = []
     failed_count = 0
     problems = []
+    good_outputs = set()
 
     for idx, task in enumerate(tasks, 1):
         in_path, out_path, filename, left_label, right_label, base = task
@@ -746,9 +890,11 @@ def batch_process_stl():
                 if warning:
                     problems.append({"file": rel_in_path, "reason": warning})
                     msg = f"[{idx}/{total}] CẦN KIỂM TRA: {out_path} - {warning}"
-                elif DONE_FILE:
+                else:
+                    good_outputs.add(out_path)
                     try:
-                        mark_done(DONE_FILE, task, signature)
+                        if DONE_FILE:
+                            mark_done(DONE_FILE, task, signature)
                     except OSError as exc:
                         print(f"Không ghi nhớ được file đã xong, lần sau sẽ làm lại: {exc}", flush=True)
                 write_progress(idx, total, msg, status="running", output_files=exported_list)
@@ -760,6 +906,33 @@ def batch_process_stl():
             failed_count += 1
             problems.append({"file": rel_in_path, "reason": f"Lỗi: {str(item_err).strip()}"})
             write_progress(idx, total, f"[{idx}/{total}] Lỗi file {filename}: {item_err}", status="running", output_files=exported_list)
+
+    if groups and DONE_FILE and SKIP_DONE:
+        good_outputs |= find_done(all_tasks, DONE_FILE, RUN_SETTINGS)
+    for idx, group in enumerate(groups, len(tasks) + 1):
+        name = os.path.relpath(group["out_path"], OUTPUT_FOLDER)
+        write_progress(idx - 1, total, f"[{idx}/{total}] Đang gộp: {name}", output_files=exported_list)
+        bad = [t[2] for t, _, _ in group["members"] if t[1] not in good_outputs]
+        reason = group["error"] or ("Chưa gộp vì file lỗi hoặc chưa cắt được: " + ", ".join(bad) if bad else None)
+        created = False
+        if not reason:
+            try:
+                reason = merge_models([(t[1], c, r) for t, c, r in group["members"]], group["out_path"], MERGE_OPTIONS)
+                created = True
+            except Exception as merge_err:
+                reason = f"Lỗi khi gộp: {merge_err}"
+        if reason:
+            failed_count += not created
+            # File gộp của lần chạy trước không còn khớp với các file lẻ
+            if not created and os.path.exists(group["out_path"]):
+                reason += " (file gộp đang có là bản cũ, không nên in)"
+            problems.append({"file": name, "reason": reason})
+            msg = f"[{idx}/{total}] CẦN KIỂM TRA: {name} - {reason}"
+        else:
+            msg = f"[{idx}/{total}] Đã gộp {len(group['members'])} hàm: {name}"
+            if group["missing"]:
+                msg += f" (không có {', '.join(group['missing'])})"
+        write_progress(idx, total, msg, output_files=exported_list)
 
     if OPEN_SCULPT_UI and exported_list and bpy.app.background:
         latest_stl = exported_list[-1]

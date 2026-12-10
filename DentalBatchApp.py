@@ -9,11 +9,14 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
-from blender_worker import discover_tasks, find_done, label_warnings
+from blender_worker import discover_tasks, find_done, label_warnings, plan_merges
 
 
 # Số phiên bản duy nhất: build.ps1 đọc dòng này để đặt cho bộ cài.
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
+
+# Chỉ tăng khi cách cắt/khắc/làm mịn thay đổi: các file đã xong sẽ được làm lại.
+PROCESSING_VERSION = "1.2.0"
 
 DEFAULT_BLENDER_EXE = r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe"
 
@@ -27,6 +30,15 @@ DEFAULT_PARAMS = {
     "TEXT_SIZE_MM": "5.0",
 }
 
+# Khổ in mặc định: ELEGOO Saturn 4 Ultra 16K
+DEFAULT_MERGE = {
+    "STEPS": "3",
+    "ANGLE_DEG": "15",
+    "LIFT_MM": "3",
+    "PLATE_W_MM": "211.68",
+    "PLATE_D_MM": "118.37",
+}
+
 PRESET_DEFAULT_KEY = "Mặc định"
 
 
@@ -34,8 +46,8 @@ class DentalBatchApp:
     def __init__(self, root):
         self.root = root
         self.root.title(f"Dental STL Batch Processor {APP_VERSION} (Blender 5.2)")
-        self.root.geometry("860x780")
-        self.root.minsize(760, 700)
+        self.root.geometry("860x850")
+        self.root.minsize(760, 740)
 
         self.input_dirs = []
         self.output_var = tk.StringVar()
@@ -47,6 +59,9 @@ class DentalBatchApp:
         self.param_vars = {
             key: tk.StringVar(value=val) for key, val in DEFAULT_PARAMS.items()
         }
+
+        self.merge_enabled_var = tk.BooleanVar(value=True)
+        self.merge_vars = {key: tk.StringVar(value=val) for key, val in DEFAULT_MERGE.items()}
 
         self.presets = {
             PRESET_DEFAULT_KEY: dict(DEFAULT_PARAMS),
@@ -122,6 +137,10 @@ class DentalBatchApp:
             self.presets = {
                 PRESET_DEFAULT_KEY: dict(DEFAULT_PARAMS),
             }
+            self.merge_enabled_var.set(bool(cfg.get("merge_enabled", True)))
+            for key, var in self.merge_vars.items():
+                var.set(str(cfg.get("merge", {}).get(key) or DEFAULT_MERGE[key]))
+
             saved_presets = cfg.get("presets", {})
             if isinstance(saved_presets, dict):
                 for p_name, p_vals in saved_presets.items():
@@ -151,6 +170,8 @@ class DentalBatchApp:
             "active_preset": self.selected_preset_var.get(),
             "params": {k: v.get().strip() for k, v in self.param_vars.items()},
             "presets": self.presets,
+            "merge_enabled": self.merge_enabled_var.get(),
+            "merge": {k: v.get().strip() for k, v in self.merge_vars.items()},
         }
         try:
             os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
@@ -247,9 +268,25 @@ class DentalBatchApp:
             ("ENGRAVE_DEPTH_MM", "Độ sâu khắc (mm)", float, 0.05, 5.0),
             ("TEXT_SIZE_MM", "Cỡ chữ (mm)", float, 1.0, 25.0),
         ]
+        parsed = self._parse_numbers(self.param_vars, specs)
+        return None if parsed is None else {key: str(val) for key, val in parsed.items()}
+
+    def _collect_merge_options(self):
+        """Trả về {} nếu không gộp, None nếu có giá trị không hợp lệ."""
+        if not self.merge_enabled_var.get():
+            return {}
+        return self._parse_numbers(self.merge_vars, [
+            ("STEPS", "Số step mỗi file gộp", int, 1, 20),
+            ("ANGLE_DEG", "Góc nghiêng (độ)", float, 0.0, 60.0),
+            ("LIFT_MM", "Nâng mẫu (mm)", float, 0.0, 30.0),
+            ("PLATE_W_MM", "Khổ in, chiều rộng (mm)", float, 50.0, 1000.0),
+            ("PLATE_D_MM", "Khổ in, chiều sâu (mm)", float, 50.0, 1000.0),
+        ])
+
+    def _parse_numbers(self, variables, specs):
         parsed = {}
         for key, label, caster, min_v, max_v in specs:
-            raw = self.param_vars[key].get().strip()
+            raw = variables[key].get().strip()
             try:
                 val = caster(raw)
             except ValueError:
@@ -262,7 +299,7 @@ class DentalBatchApp:
                     parent=self.root
                 )
                 return None
-            parsed[key] = str(val)
+            parsed[key] = val
         return parsed
 
     def save_preset(self):
@@ -446,6 +483,21 @@ class DentalBatchApp:
         self.btn_delete_preset = ttk.Button(frm_preset_bar, text="Xóa", command=self.delete_selected_preset, state="disabled")
         self.btn_delete_preset.pack(side="left")
 
+        frm_merge = ttk.LabelFrame(self.root, text="3. Gộp file để in (Chitubox)", padding=(4, 4))
+        frm_merge.pack(fill="x", padx=12, pady=5)
+
+        def add_merge_entry(key, before, after, width):
+            ttk.Label(frm_merge, text=before, background="#FFFFFF").pack(side="left", padx=(0, 4), pady=4)
+            ttk.Entry(frm_merge, textvariable=self.merge_vars[key], width=width).pack(side="left", pady=4)
+            ttk.Label(frm_merge, text=after, background="#FFFFFF").pack(side="left", padx=(4, 14), pady=4)
+
+        ttk.Checkbutton(frm_merge, text="Gộp mỗi", variable=self.merge_enabled_var).pack(side="left", padx=(10, 0))
+        add_merge_entry("STEPS", "", "step thành 1 file", 4)
+        add_merge_entry("ANGLE_DEG", "Góc nghiêng:", "độ (0 = nằm phẳng)", 5)
+        add_merge_entry("LIFT_MM", "Nâng:", "mm", 5)
+        add_merge_entry("PLATE_W_MM", "Khổ in:", "x", 7)
+        add_merge_entry("PLATE_D_MM", "", "mm", 7)
+
         frm_ctrl = ttk.Frame(self.root)
         frm_ctrl.pack(fill="x", padx=12, pady=4)
 
@@ -461,7 +513,7 @@ class DentalBatchApp:
         self.lbl_status = ttk.Label(frm_ctrl, text="Tiến độ: 0/0 (0%)")
         self.lbl_status.pack(side="left", padx=12)
 
-        frm_prog = ttk.LabelFrame(self.root, text="3. Tiến độ xử lý", padding=(4, 4))
+        frm_prog = ttk.LabelFrame(self.root, text="4. Tiến độ xử lý", padding=(4, 4))
         frm_prog.pack(fill="both", expand=True, padx=12, pady=(2, 10))
 
         self.progressbar = ttk.Progressbar(
@@ -635,7 +687,7 @@ class DentalBatchApp:
         except ValueError:  # khác ổ đĩa
             return False
 
-    def _confirm_preview(self, tasks, done, out_dir):
+    def _confirm_preview(self, tasks, done, out_dir, groups=()):
         """Bảng xem trước nơi xuất và chữ sẽ khắc.
 
         Trả về None nếu hủy, True nếu chạy và bỏ qua file đã xong, False nếu làm lại tất cả.
@@ -660,6 +712,19 @@ class DentalBatchApp:
         )
         lbl_summary = ttk.Label(dlg)
         lbl_summary.pack(anchor="w", padx=12, pady=(10, 4))
+        if groups:
+            names = [os.path.basename(g["out_path"]) for g in groups if not g["error"]]
+            text = f"Sau đó gộp thành {len(names)} file: " + ", ".join(names[:6]) + (", ..." if len(names) > 6 else "")
+            ttk.Label(dlg, text=text, wraplength=780, justify="left").pack(anchor="w", padx=12, pady=(0, 4))
+            notes = [f"{os.path.basename(g['out_path'])}: {g['error']}" for g in groups if g["error"]]
+            notes += [
+                f"{os.path.basename(g['out_path'])}: không có {', '.join(g['missing'])}" for g in groups if g["missing"]
+            ]
+            if notes:
+                ttk.Label(
+                    dlg, text="\n".join(notes[:4] + (["..."] if len(notes) > 4 else [])),
+                    foreground="#B91C1C", wraplength=780, justify="left"
+                ).pack(anchor="w", padx=12, pady=(0, 4))
 
         def accept():
             result.append(skip_var.get())
@@ -716,7 +781,7 @@ class DentalBatchApp:
                 tree.item(item, tags=(tag,) if tag else ())
 
             lbl_summary.configure(text=f"{to_run} file sẽ được xử lý và xuất vào: {os.path.normpath(out_dir)}")
-            btn_run.configure(text="Vẫn chạy" if warned else "Bắt đầu chạy", state="normal" if to_run else "disabled")
+            btn_run.configure(text="Vẫn chạy" if warned else "Bắt đầu chạy", state="normal" if to_run or groups else "disabled")
             if warned:
                 lbl_warning.configure(
                     text=f"{warned}/{to_run} file sẽ khắc chữ mặc định vì không đọc được mã (dòng màu đỏ).\n"
@@ -778,7 +843,8 @@ class DentalBatchApp:
             return
 
         parsed_params = self._validate_and_collect_params()
-        if parsed_params is None:
+        merge_options = self._collect_merge_options()
+        if parsed_params is None or merge_options is None:
             return
 
         tasks = discover_tasks(in_dirs, out_dir)
@@ -789,9 +855,10 @@ class DentalBatchApp:
 
         self._save_config()
         done_file = os.path.join(os.path.dirname(self._config_file_path()), "processed_files.json")
-        run_settings = {**parsed_params, "APP_VERSION": APP_VERSION}
+        run_settings = {**parsed_params, "APP_VERSION": PROCESSING_VERSION}
         done = find_done(tasks, done_file, run_settings)
-        skip_done = self._confirm_preview(tasks, done, out_dir)
+        groups = plan_merges(tasks, merge_options["STEPS"]) if merge_options else []
+        skip_done = self._confirm_preview(tasks, done, out_dir, groups)
         if skip_done is None:
             self.append_log("Đã hủy ở bước xem trước, chưa xử lý file nào.")
             return
@@ -808,8 +875,9 @@ class DentalBatchApp:
         self.final_result = None
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
-        self.progressbar.configure(maximum=stl_count, value=0)
-        self.lbl_status.configure(text=f"Tiến độ: 0/{stl_count} (0%)")
+        total = stl_count + len(groups)
+        self.progressbar.configure(maximum=total, value=0)
+        self.lbl_status.configure(text=f"Tiến độ: 0/{total} (0%)")
 
         self.txt_log.configure(state="normal")
         self.txt_log.delete("1.0", "end")
@@ -833,6 +901,7 @@ class DentalBatchApp:
         env["DENTAL_INPUT_FOLDERS"] = json.dumps(in_dirs)
         env["DENTAL_OUTPUT_FOLDER"] = out_dir
         env["DENTAL_PROGRESS_FILE"] = self.progress_file
+        env["DENTAL_MERGE_OPTIONS"] = json.dumps(merge_options)
         env["DENTAL_DONE_FILE"] = done_file
         env["DENTAL_SKIP_DONE"] = "1" if skip_done else "0"
         env["DENTAL_RUN_SETTINGS"] = json.dumps(run_settings)

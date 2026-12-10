@@ -6,6 +6,7 @@ import math
 import os
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -47,13 +48,27 @@ def write_stl(path, tris):
             f.write(struct.pack("<12fH", 0, 0, 0, *[c for v in tri for c in v], 0))
 
 
-def arch_tris(segments=80, rows=6):
-    """Khối chữ U đơn giản (rộng 10 mm, cao 12 mm) thay cho mẫu hàm."""
+def read_stl(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    (count,) = struct.unpack("<I", data[80:84])
+    assert len(data) == 84 + 50 * count
+    return [(t[3:6], t[6:9], t[9:12]) for t in struct.iter_unpack("<12fH", data[84:])]
+
+
+def bounds(tris):
+    return [(min(v[a] for t in tris for v in t), max(v[a] for t in tris for v in t)) for a in range(3)]
+
+
+def arch_tris(segments=80, rows=6, teeth=0.0):
+    """Khối chữ U đơn giản (rộng 10 mm, cao 12 mm) thay cho mẫu hàm; teeth là độ nhấp nhô mặt nhai."""
     def ring(i):
         t = math.pi * i / segments
         cx, cy = math.cos(t), -math.sin(t)
         pts = [(cx * (15 + 10 * r / rows), cy * (25 + 10 * r / rows)) for r in range(rows + 1)]
-        return [(x, y, 0.0) for x, y in pts] + [(x, y, 12.0) for x, y in reversed(pts)]
+        return [(x, y, 0.0) for x, y in pts] + [
+            (x, y, 12.0 + teeth * math.sin(i * 0.7) ** 2) for x, y in reversed(pts)
+        ]
 
     rings = [ring(i) for i in range(segments + 1)]
     n = len(rings[0])
@@ -383,6 +398,53 @@ class PreviewTests(unittest.TestCase):
                 self.assertFalse(seen["started"] or seen["out_created"])
 
 
+class MergePlanTests(unittest.TestCase):
+    def plan(self, files, steps=3):
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in files:
+                path = os.path.join(tmp, "in", *rel.split("/"))
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "w").close()
+            out = os.path.join(tmp, "out")
+            groups = worker.plan_merges(worker.discover_tasks([os.path.join(tmp, "in")], out), steps)
+            for g in groups:
+                g["out"] = os.path.relpath(g["out_path"], out).replace(os.sep, "/")
+            return groups
+
+    def files(self, case, steps, jaws="UL"):
+        return [f"{case}/x/{s}/Processed_{j}_{s}.stl" for s in steps for j in jaws]
+
+    def test_every_three_steps_of_each_case_become_one_file(self):
+        groups = self.plan(self.files("A LX001", range(55, 60)) + self.files("B LX002", range(55, 58)))
+        self.assertEqual(
+            [g["out"] for g in groups],
+            ["A LX001/Gop/LX001_55-57.stl", "A LX001/Gop/LX001_58-59.stl", "B LX002/Gop/LX002_55-57.stl"],
+        )
+        self.assertEqual([len(g["members"]) for g in groups], [6, 4, 6])
+        self.assertEqual([g["error"] for g in groups], [None] * 3)
+
+    def test_gap_in_steps_is_visible_in_the_name(self):
+        (group,) = self.plan(self.files("A LX001", [55, 57, 58]))
+        self.assertEqual(group["out"], "A LX001/Gop/LX001_55_57_58.stl")
+
+    def test_missing_jaw_is_listed(self):
+        (group,) = self.plan(self.files("A LX001", [55, 56]) + self.files("A LX001", [57], "L"))
+        self.assertEqual((group["missing"], group["error"]), (["U57"], None))
+
+    def test_single_jaw_case_has_nothing_missing(self):
+        (group,) = self.plan(self.files("A LX001", [55, 56, 57], "L"))
+        self.assertEqual(group["missing"], [])
+
+    def test_two_models_for_the_same_place_are_not_merged(self):
+        (group,) = self.plan(["A LX001/55/a/Processed_U_55.stl", "A LX001/55/b/Processed_U_55.stl"])
+        self.assertIn("U55", group["error"])
+
+    def test_file_without_jaw_is_reported(self):
+        groups = self.plan(self.files("A LX001", [55]) + ["A LX001/55/Processed_thu.stl"])
+        self.assertEqual([bool(g["error"]) for g in groups], [False, True])
+        self.assertIn("Processed_thu.stl", groups[1]["error"])
+
+
 class ConfigTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -445,6 +507,18 @@ class ConfigTests(unittest.TestCase):
             self.with_app(lambda app: (app.input_dirs, list(app.lst_input.get(0, "end")))), (expected, expected)
         )
 
+    def test_merge_options_default_and_survive_restart(self):
+        def change(app):
+            defaults = app._collect_merge_options()
+            app.merge_vars["ANGLE_DEG"].set("0")
+            app._save_config()
+            return defaults
+        self.assertEqual(
+            self.with_app(change),
+            {"STEPS": 3, "ANGLE_DEG": 15.0, "LIFT_MM": 3.0, "PLATE_W_MM": 211.68, "PLATE_D_MM": 118.37},
+        )
+        self.assertEqual(self.with_app(lambda app: app._collect_merge_options()["ANGLE_DEG"]), 0.0)
+
     def test_adding_same_folder_twice_keeps_one(self):
         def add(app):
             app.add_input_dirs(["D:/in/A"])
@@ -505,7 +579,7 @@ class OutputFolderGuardTests(unittest.TestCase):
                     app.set_input_dirs([in_dir])
                     app.output_var.set(os.path.join(tmp, out_rel))
                     app.blender_var.set(sys.executable)
-                    app._confirm_preview = lambda tasks, done, out_dir: True
+                    app._confirm_preview = lambda *args: True
                     app.start_processing()
                     return thread.called, warning.call_count
             finally:
@@ -573,7 +647,7 @@ class EndToEndTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_app(self, worker_script=None, input_dirs=None):
+    def run_app(self, worker_script=None, input_dirs=None, merge=False):
         """Chạy app với Blender thật, trả về các hộp thoại [(loại, nội dung)]."""
         dialogs = []
 
@@ -593,6 +667,7 @@ class EndToEndTests(unittest.TestCase):
                 app.blender_var.set(app_module.DEFAULT_BLENDER_EXE)
                 app.run_headless_var.set(True)
                 app.param_vars["VOXEL_SIZE_MM"].set("0.5")
+                app.merge_enabled_var.set(merge)
                 if worker_script:
                     app._get_worker_script_path = lambda: worker_script
                 root.after(300, lambda: click(open_dialog(root), "chạy"))
@@ -663,6 +738,97 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("Đang xử lý: Processed_L_57", self.log)
         self.assertEqual(kind, "warning", self.log)
         self.assertIn("1/2 file", message)
+
+    def make_steps(self, steps, jaws="UL"):
+        for step in steps:
+            for jaw in jaws:
+                write_stl(
+                    os.path.join(self.in_dir, "A LX001", str(step), f"Processed_{jaw}_{step}.stl"),
+                    arch_tris(teeth=2.0),
+                )
+
+    def test_merged_file_holds_all_models_tilted_and_lifted(self):
+        self.make_steps([55, 56, 57])
+        self.assertEqual(self.run_app(merge=True)[0], "info", self.log)
+        case = os.path.join(self.out_dir, "A LX001")
+        merged = read_stl(os.path.join(case, "Gop", "LX001_55-57.stl"))
+        singles = sum(
+            len(read_stl(os.path.join(case, str(s), f"Processed_{j}_{s}.stl"))) for s in (55, 56, 57) for j in "UL"
+        )
+        self.assertEqual(len(merged), singles)
+        (x0, x1), (y0, y1), (z0, z1) = bounds(merged)
+        self.assertAlmostEqual(z0, 3.0, places=3)
+        self.assertGreater(z1 - z0, 18)  # nằm phẳng chỉ cao khoảng 14
+        self.assertLessEqual(x1 - x0, 211.68)
+        self.assertLessEqual(y1 - y0, 118.37)
+
+        # Chạy lại khi mọi file lẻ đã xong vẫn tạo lại được file gộp.
+        os.remove(os.path.join(case, "Gop", "LX001_55-57.stl"))
+        self.assertEqual(self.run_app(merge=True)[0], "info", self.log)
+        self.assertNotIn("Đang xử lý", self.log)
+        self.assertTrue(os.path.isfile(os.path.join(case, "Gop", "LX001_55-57.stl")))
+
+    def test_group_with_untrimmed_model_is_not_merged(self):
+        self.make_steps([55, 56])
+        write_stl(os.path.join(self.in_dir, "A LX001", "57", "Processed_L_57.stl"), flat_tris())
+        kind, message = self.run_app(merge=True)
+        self.assertEqual(kind, "warning", self.log)
+        self.assertIn("LX001_55-57.stl", message)
+        self.assertIn("Processed_L_57.stl", message)
+        self.assertFalse(os.path.exists(os.path.join(self.out_dir, "A LX001", "Gop", "LX001_55-57.stl")))
+
+    def merge_in_blender(self, models, **options):
+        """Gọi thẳng merge_models trong Blender (cần numpy của Blender)."""
+        paths = []
+        for i, tris in enumerate(models):
+            paths.append(os.path.join(self.in_dir, f"{i}.stl"))
+            write_stl(paths[-1], tris)
+        out = os.path.join(self.in_dir, "merged.stl")
+        opts = {"ANGLE_DEG": 15.0, "LIFT_MM": 3.0, "PLATE_W_MM": 211.68, "PLATE_D_MM": 118.37, **options}
+        placed = [(p, i, 0) for i, p in enumerate(paths)]
+        code = (
+            f"import sys; sys.path.insert(0, {ROOT!r}); sys.dont_write_bytecode = True; import blender_worker as w; "
+            f"print('WARN=' + repr(w.merge_models({placed!r}, {out!r}, {opts!r})))"
+        )
+        run = subprocess.run(
+            [app_module.DEFAULT_BLENDER_EXE, "--background", "--python-exit-code", "1", "--python-expr", code],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return read_stl(out), "WARN=None" not in run.stdout
+
+    def test_every_source_orientation_ends_up_the_same(self):
+        arch = arch_tris(teeth=2.0)
+        turn = lambda f: [tuple(f(*v) for v in t) for t in arch]
+        models = [
+            arch,
+            turn(lambda x, y, z: (-x, -y, z)),  # quay 180 độ trên mặt bàn
+            turn(lambda x, y, z: (x, -y, -z)),  # lật ngửa
+        ]
+        merged, warned = self.merge_in_blender(models)
+        self.assertFalse(warned)
+        n = len(arch)
+        parts = [merged[i * n:(i + 1) * n] for i in range(3)]
+        for part in parts:
+            (_, _), (y0, y1), (z0, z1) = bounds(part)
+            third = (y1 - y0) / 3
+            front = min(v[2] for t in part for v in t if v[1] < y0 + third)  # điểm thấp nhất của mặt đế
+            back = min(v[2] for t in part for v in t if v[1] > y1 - third)
+            self.assertGreater(front, back + 3)  # răng cửa (phía trước) cao hơn
+            self.assertAlmostEqual(z0, 3.0, places=3)
+            self.assertAlmostEqual(z1, bounds(parts[0])[2][1], places=3)
+        for left, right in zip(parts, parts[1:]):
+            self.assertGreaterEqual(bounds(right)[0][0] - bounds(left)[0][1], 2.99)  # hở 3 mm
+
+    def test_flat_merge_sits_on_the_plate(self):
+        merged, _ = self.merge_in_blender([arch_tris(teeth=2.0)], ANGLE_DEG=0.0)
+        self.assertAlmostEqual(bounds(merged)[2][0], 0.0, places=3)
+        self.assertLess(bounds(merged)[2][1], 14.1)
+
+    def test_too_big_for_plate_is_warned_but_never_scaled(self):
+        merged, warned = self.merge_in_blender([arch_tris(teeth=2.0)], ANGLE_DEG=0.0, PLATE_W_MM=40.0)
+        self.assertTrue(warned)
+        self.assertAlmostEqual(bounds(merged)[0][1] - bounds(merged)[0][0], 50.0, places=2)
 
     def test_broken_and_untrimmed_files_are_named_in_warning(self):
         case = os.path.join(self.in_dir, "AB123", "01")
