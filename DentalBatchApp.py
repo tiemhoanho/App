@@ -1,5 +1,7 @@
 import os
 import sys
+import glob
+import time
 import json
 import uuid
 import shutil
@@ -13,7 +15,7 @@ from blender_worker import discover_tasks, find_done, label_warnings, plan_merge
 
 
 # Số phiên bản duy nhất: build.ps1 đọc dòng này để đặt cho bộ cài.
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 
 # Chỉ tăng khi cách cắt/khắc/làm mịn thay đổi: các file đã xong sẽ được làm lại.
 PROCESSING_VERSION = "1.5.1"
@@ -49,6 +51,30 @@ DEFAULT_CHECK = {
 
 PRESET_DEFAULT_KEY = "Mặc định"
 
+CHITUBOX_GLOBS = [
+    r"C:\Program Files\CHITUBOX*\CHITUBOX.exe",
+    r"C:\Program Files (x86)\CHITUBOX*\CHITUBOX.exe",
+]
+
+
+def find_chitubox(saved):
+    """Đường dẫn CHITUBOX.exe: chỗ đã lưu nếu còn, nếu không thì nơi cài mặc định; rỗng nếu không thấy."""
+    if saved and os.path.isfile(saved):
+        return saved
+    for pattern in CHITUBOX_GLOBS:
+        found = sorted(glob.glob(pattern))
+        if found:
+            return found[0]
+    return ""
+
+
+def merged_outputs(groups, since):
+    """File gộp được ghi trong lần chạy này (bỏ nhóm không gộp được và file cũ của lần trước)."""
+    return [
+        g["out_path"] for g in groups
+        if not g.get("error") and os.path.isfile(g["out_path"]) and os.path.getmtime(g["out_path"]) >= since
+    ]
+
 
 class DentalBatchApp:
     def __init__(self, root):
@@ -70,6 +96,11 @@ class DentalBatchApp:
 
         self.merge_enabled_var = tk.BooleanVar(value=True)
         self.merge_vars = {key: tk.StringVar(value=val) for key, val in DEFAULT_MERGE.items()}
+        self.open_chitubox_var = tk.BooleanVar(value=True)
+        self.chitubox_var = tk.StringVar()
+        self.run_started = 0.0
+        self.run_groups = []
+        self.last_merged = []
         self.check_enabled_var = tk.BooleanVar(value=True)
         self.check_vars = {key: tk.StringVar(value=val) for key, val in DEFAULT_CHECK.items()}
 
@@ -102,6 +133,7 @@ class DentalBatchApp:
         self.root.configure(bg="#F3F5F8")
         style.configure(".", font=("Segoe UI", 9))
         style.configure("TFrame", background="#F3F5F8")
+        style.configure("Card.TFrame", background="#FFFFFF")
         style.configure("TLabel", background="#F3F5F8", foreground="#1F2937")
         style.configure("TLabelframe", background="#FFFFFF", foreground="#111827", bordercolor="#D1D5DB", relief="solid", borderwidth=1)
         style.configure("TLabelframe.Label", background="#FFFFFF", foreground="#0F4C81", font=("Segoe UI", 9, "bold"))
@@ -151,6 +183,8 @@ class DentalBatchApp:
             for key, var in self.merge_vars.items():
                 var.set(str(cfg.get("merge", {}).get(key) or DEFAULT_MERGE[key]))
             self.check_enabled_var.set(bool(cfg.get("check_enabled", True)))
+            self.open_chitubox_var.set(bool(cfg.get("open_chitubox", True)))
+            self.chitubox_var.set(str(cfg.get("chitubox_exe", "")))
             for key, var in self.check_vars.items():
                 var.set(str(cfg.get("check", {}).get(key) or DEFAULT_CHECK[key]))
 
@@ -186,6 +220,8 @@ class DentalBatchApp:
             "merge_enabled": self.merge_enabled_var.get(),
             "merge": {k: v.get().strip() for k, v in self.merge_vars.items()},
             "check_enabled": self.check_enabled_var.get(),
+            "open_chitubox": self.open_chitubox_var.get(),
+            "chitubox_exe": self.chitubox_var.get().strip(),
             "check": {k: v.get().strip() for k, v in self.check_vars.items()},
         }
         try:
@@ -524,12 +560,18 @@ class DentalBatchApp:
             ttk.Entry(frame, textvariable=variable, width=width).pack(side="left", pady=4)
             ttk.Label(frame, text=after, background="#FFFFFF").pack(side="left", padx=(4, 14), pady=4)
 
-        ttk.Checkbutton(frm_merge, text="Gộp mỗi", variable=self.merge_enabled_var).pack(side="left", padx=(10, 0))
-        add_entry(frm_merge, self.merge_vars["STEPS"], "", "step thành 1 file", 4)
-        add_entry(frm_merge, self.merge_vars["ANGLE_DEG"], "Góc nghiêng:", "độ (0 = nằm phẳng)", 5)
-        add_entry(frm_merge, self.merge_vars["LIFT_MM"], "Nâng:", "mm", 5)
-        add_entry(frm_merge, self.merge_vars["PLATE_W_MM"], "Khổ in:", "x", 7)
-        add_entry(frm_merge, self.merge_vars["PLATE_D_MM"], "", "mm", 7)
+        row = ttk.Frame(frm_merge, style="Card.TFrame")
+        row.pack(fill="x")
+        ttk.Checkbutton(row, text="Gộp mỗi", variable=self.merge_enabled_var).pack(side="left", padx=(10, 0))
+        add_entry(row, self.merge_vars["STEPS"], "", "step thành 1 file", 4)
+        add_entry(row, self.merge_vars["ANGLE_DEG"], "Góc nghiêng:", "độ (0 = nằm phẳng)", 5)
+        add_entry(row, self.merge_vars["LIFT_MM"], "Nâng:", "mm", 5)
+        add_entry(row, self.merge_vars["PLATE_W_MM"], "Khổ in:", "x", 7)
+        add_entry(row, self.merge_vars["PLATE_D_MM"], "", "mm", 7)
+        ttk.Checkbutton(
+            frm_merge, text="Mở file gộp trong Chitubox khi xong (không mở nếu có file cần kiểm tra)",
+            variable=self.open_chitubox_var,
+        ).pack(anchor="w", padx=(10, 0), pady=(0, 2))
 
         frm_check = ttk.LabelFrame(self.root, text="4. Đo độ lệch so với file gốc (phần khay ôm)", padding=(4, 4))
         frm_check.pack(fill="x", padx=12, pady=5)
@@ -550,6 +592,9 @@ class DentalBatchApp:
 
         self.btn_open_out = ttk.Button(frm_ctrl, text="Mở thư mục đầu ra", command=self.open_output_folder)
         self.btn_open_out.pack(side="left", padx=(6, 0))
+
+        self.btn_chitubox = ttk.Button(frm_ctrl, text="Mở trong Chitubox...", command=self.choose_for_chitubox)
+        self.btn_chitubox.pack(side="left", padx=(6, 0))
 
         self.lbl_status = ttk.Label(frm_ctrl, text="Tiến độ: 0/0 (0%)")
         self.lbl_status.pack(side="left", padx=12)
@@ -593,6 +638,48 @@ class DentalBatchApp:
             os.startfile(out_dir)
         else:
             messagebox.showinfo("Chưa có thư mục", "Thư mục đầu ra chưa tồn tại.", parent=self.root)
+
+    def open_in_chitubox(self, path):
+        exe = find_chitubox(self.chitubox_var.get().strip())
+        if not exe:
+            exe = filedialog.askopenfilename(
+                title="Chọn CHITUBOX.exe", filetypes=[("Chitubox", "*.exe")], parent=self.root
+            )
+            if not exe:
+                return False
+        if exe != self.chitubox_var.get().strip():
+            self.chitubox_var.set(exe)
+            self._save_config()
+        try:
+            subprocess.Popen([exe, os.path.normpath(path)])
+        except OSError as exc:
+            self.append_log(f"[Lỗi] Không mở được Chitubox: {exc}")
+            return False
+        self.append_log(f"Đã mở trong Chitubox: {path}")
+        return True
+
+    def choose_for_chitubox(self):
+        start = os.path.dirname(self.last_merged[0]) if self.last_merged else self.output_var.get().strip()
+        path = filedialog.askopenfilename(
+            title="Chọn file gộp để mở trong Chitubox", initialdir=start or None,
+            filetypes=[("STL", "*.stl")], parent=self.root,
+        )
+        if path:
+            self.open_in_chitubox(path)
+
+    def _open_merged_in_chitubox(self, problems):
+        self.last_merged = merged_outputs(self.run_groups, self.run_started)
+        if not (self.open_chitubox_var.get() and self.last_merged):
+            return
+        if problems:
+            self.append_log("Có file cần kiểm tra nên chưa tự mở Chitubox. Xem lại rồi bấm \"Mở trong Chitubox...\".")
+            return
+        self.open_in_chitubox(self.last_merged[0])
+        rest = self.last_merged[1:]
+        if rest:
+            self.append_log(f"Còn {len(rest)} file gộp khác, bấm \"Mở trong Chitubox...\" để mở tiếp:")
+            for path in rest:
+                self.append_log(f"- {path}")
 
     def stop_processing(self):
         if not self.is_running or not self.worker_proc:
@@ -720,6 +807,7 @@ class DentalBatchApp:
         else:
             messagebox.showinfo("Hoàn thành", "Đã xử lý xong toàn bộ file STL!", parent=self.root)
         self.root.attributes("-topmost", False)
+        self._open_merged_in_chitubox(problems)
 
     def _is_same_or_inside(self, path, parent):
         path, parent = (os.path.normcase(os.path.realpath(p)) for p in (path, parent))
@@ -909,6 +997,8 @@ class DentalBatchApp:
         stl_count -= skipped
 
         os.makedirs(out_dir, exist_ok=True)
+        self.run_started = time.time() - 1
+        self.run_groups = groups
         self.progress_file = os.path.join(tempfile.gettempdir(), f"dental_prog_{uuid.uuid4().hex}.json")
         self.last_msg = ""
         self.is_running = True

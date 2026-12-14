@@ -606,6 +606,84 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(self.with_app(self.save_preset), (0, 1))
 
 
+class ChituboxTests(unittest.TestCase):
+    setUp = ConfigTests.setUp
+    with_app = ConfigTests.with_app
+
+    def merged(self, folder, name, error=None, age=0):
+        path = os.path.join(folder, "Gop", name)
+        write_stl(path, flat_tris())
+        if age:
+            os.utime(path, (time.time() - age, time.time() - age))
+        return {"out_path": path, "members": [], "missing": [], "error": error}
+
+    def test_finds_saved_path_then_default_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, "CHITUBOX", "CHITUBOX.exe")
+            os.makedirs(os.path.dirname(exe))
+            open(exe, "w").close()
+            with mock.patch.object(app_module, "CHITUBOX_GLOBS", [os.path.join(tmp, "CHITUBOX*", "CHITUBOX.exe")]):
+                self.assertEqual(app_module.find_chitubox(""), exe)
+                self.assertEqual(app_module.find_chitubox(os.path.join(tmp, "missing.exe")), exe)
+            with mock.patch.object(app_module, "CHITUBOX_GLOBS", []):
+                self.assertEqual(app_module.find_chitubox(""), "")
+                self.assertEqual(app_module.find_chitubox(exe), exe)
+
+    def test_only_merged_files_written_in_this_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            start = time.time() - 1
+            fresh = self.merged(tmp, "LX001_555657.stl")
+            old = self.merged(tmp, "LX001_525354.stl", age=3600)
+            failed = self.merged(tmp, "LX001_585960.stl", error="Chưa gộp")
+            missing = {"out_path": os.path.join(tmp, "Gop", "x.stl"), "error": None}
+            self.assertEqual(app_module.merged_outputs([fresh, old, failed, missing], start), [fresh["out_path"]])
+
+    def finish(self, app, groups, problems=()):
+        app.run_started = time.time() - 1
+        app.run_groups = groups
+        app.chitubox_var.set(sys.executable)
+        app.final_result = {"total": 6, "problems": list(problems)}
+        with mock.patch.object(app_module.subprocess, "Popen") as popen, \
+                mock.patch.object(app_module.messagebox, "showinfo"), \
+                mock.patch.object(app_module.messagebox, "showwarning"):
+            app._notify_completed_once()
+        return [c.args[0] for c in popen.call_args_list]
+
+    def test_opens_first_merged_file_after_clean_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            groups = [self.merged(tmp, "A_555657.stl"), self.merged(tmp, "B_555657.stl")]
+            calls = self.with_app(lambda app: self.finish(app, groups))
+            self.assertEqual(calls, [[sys.executable, groups[0]["out_path"]]])
+
+    def test_does_not_open_when_files_need_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            groups = [self.merged(tmp, "A_555657.stl")]
+            problem = [{"file": "L55.stl", "reason": "Không đạt"}]
+            self.assertEqual(self.with_app(lambda app: self.finish(app, groups, problem)), [])
+
+    def test_option_off_and_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            groups = [self.merged(tmp, "A_555657.stl")]
+
+            def turn_off(app):
+                app.open_chitubox_var.set(False)
+                app._save_config()
+                return self.finish(app, groups)
+
+            self.assertEqual(self.with_app(turn_off), [])
+            self.assertFalse(self.with_app(lambda app: app.open_chitubox_var.get()))
+
+    def test_button_opens_chosen_file(self):
+        def press(app):
+            app.chitubox_var.set(sys.executable)
+            with mock.patch.object(app_module.filedialog, "askopenfilename", return_value="D:/x/Gop/A.stl"), \
+                    mock.patch.object(app_module.subprocess, "Popen") as popen:
+                click(app.root, "Mở trong Chitubox")
+            return [c.args[0] for c in popen.call_args_list]
+
+        self.assertEqual(self.with_app(press), [[sys.executable, os.path.normpath("D:/x/Gop/A.stl")]])
+
+
 class OutputFolderGuardTests(unittest.TestCase):
     def start(self, out_rel):
         """Bấm Bắt đầu với đầu vào <tmp>/in; trả về (có chạy worker không, số cảnh báo)."""
