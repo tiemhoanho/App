@@ -53,6 +53,8 @@ TARGET_TRIANGLES = get_int_env("DENTAL_TARGET_TRIANGLES", 285000)
 
 ENGRAVE_DEPTH_MM = get_float_env("DENTAL_ENGRAVE_DEPTH_MM", 0.35)
 TEXT_SIZE_MM = get_float_env("DENTAL_TEXT_SIZE_MM", 5.0)
+# Độ sâu rãnh đánh dấu đường cắt khay; 0 là không khắc
+TRIMLINE_DEPTH_MM = get_float_env("DENTAL_TRIMLINE_DEPTH_MM", 0.0)
 
 
 # ==========================================
@@ -268,10 +270,16 @@ def task_signature(task, settings):
     """Mọi thứ ảnh hưởng tới kết quả; khác đi thì phải làm lại file."""
     in_path, _out_path, _filename, case_code, jaw_label, _base = task
     info = os.stat(in_path)
+    try:  # xóa gai và khắc rãnh đều dựa vào đường cắt khay
+        line = os.stat(trimline_path(in_path))
+        trimline = [line.st_size, line.st_mtime_ns]
+    except OSError:
+        trimline = None
     return {
         "source": _path_key(in_path),
         "size": info.st_size,
         "mtime_ns": info.st_mtime_ns,
+        "trimline": trimline,
         "labels": [case_code, jaw_label],
         "settings": settings,
     }
@@ -454,12 +462,17 @@ def rate_deviation(stats, limits):
     return "Đạt"
 
 
-def read_trimline(source_path):
-    """Các điểm của đường cắt khay đi kèm file Processed_*.stl, rỗng nếu không có."""
+def trimline_path(source_path):
+    """File đường cắt khay đi kèm Processed_L_55.stl là Trimline_L_55.pts cùng thư mục."""
     folder, name = os.path.split(source_path)
     stem = re.sub("processed", "Trimline", os.path.splitext(name)[0], flags=re.IGNORECASE)
+    return os.path.join(folder, stem + ".pts")
+
+
+def read_trimline(source_path):
+    """Các điểm của đường cắt khay đi kèm file Processed_*.stl, rỗng nếu không có."""
     try:
-        with open(os.path.join(folder, stem + ".pts"), "r", encoding="utf-8", errors="replace") as f:
+        with open(trimline_path(source_path), "r", encoding="utf-8", errors="replace") as f:
             rows = [line.split() for line in f.read().split("END", 1)[-1].splitlines()]
         return [tuple(float(x) for x in row[:3]) for row in rows if len(row) >= 3]
     except (OSError, ValueError):
@@ -552,6 +565,36 @@ def remove_fragments(obj, max_size=0.5):
     return len(tiny)
 
 
+GROOVE_RADIUS_MM = 0.3
+
+
+def engrave_trimline(obj, trimline, depth):
+    """Ấn một rãnh mảnh vào bề mặt dọc theo đường cắt khay (vòng khép kín) để cắt tay theo."""
+    from mathutils.kdtree import KDTree
+    points = [Vector(p) for p in trimline]
+    dense = []
+    for a, b in zip(points, points[1:] + points[:1]):
+        pieces = max(1, math.ceil((b - a).length / 0.05))
+        dense.extend(a.lerp(b, i / pieces) for i in range(pieces))
+    tree = KDTree(len(dense))
+    for i, point in enumerate(dense):
+        tree.insert(point, i)
+    tree.balance()
+
+    world = obj.matrix_world
+    to_local = world.inverted().to_3x3()
+    moves = []
+    for v in obj.data.vertices:
+        distance = tree.find(world @ v.co)[2]
+        if distance < GROOVE_RADIUS_MM:
+            normal = (world.to_3x3() @ v.normal).normalized()
+            moves.append((v, to_local @ (normal * (depth * (1.0 - (distance / GROOVE_RADIUS_MM) ** 2)))))
+    for v, offset in moves:
+        v.co -= offset
+    obj.data.update()
+    return len(moves)
+
+
 def _load_bvh(path):
     from mathutils.bvhtree import BVHTree
     clear_scene()
@@ -577,7 +620,7 @@ def _is_inside(bvh, point):
     return votes >= 2
 
 
-def measure_deviation(source_path, processed_path, good_mm, bad_mm):
+def measure_deviation(source_path, processed_path, good_mm, bad_mm, groove=False):
     """Phần trăm số điểm trên file gốc lệch quá good_mm và bad_mm so với mẫu đã xử lý.
 
     Chỉ tính phần khay ôm (phía răng của đường cắt khay; không có Trimline thì lấy từ 45% chiều cao).
@@ -599,7 +642,13 @@ def measure_deviation(source_path, processed_path, good_mm, bad_mm):
         for i, point in enumerate(trimline):
             tree.insert(point, i)
         tree.balance()
-        covered = [v for v in vertices if v.co.z * up >= tree.find(v.co)[0].z * up]
+        # Có khắc đường cắt thì bỏ dải sát đường cắt: rãnh đó là cố ý
+        margin = GROOVE_RADIUS_MM + 0.3 if groove else 0.0
+        covered = []
+        for v in vertices:
+            nearest, _index, distance = tree.find(v.co)
+            if v.co.z * up >= nearest.z * up and distance >= margin:
+                covered.append(v)
     else:
         limit = low + 0.45 * (high - low) if base_below else high - 0.45 * (high - low)
         covered = [v for v in vertices if v.co.z * up >= limit * up]
@@ -627,7 +676,9 @@ def measure_deviation(source_path, processed_path, good_mm, bad_mm):
 def check_deviation(task):
     """Đo một file; trả về (dòng ghi log, lý do cần xem lại hoặc None, xếp loại)."""
     try:
-        stats = measure_deviation(task[0], task[1], CHECK_OPTIONS["GOOD_MM"], CHECK_OPTIONS["BAD_MM"])
+        stats = measure_deviation(
+            task[0], task[1], CHECK_OPTIONS["GOOD_MM"], CHECK_OPTIONS["BAD_MM"], groove=TRIMLINE_DEPTH_MM > 0
+        )
     except Exception as exc:
         reason = f"Không đo được độ lệch: {exc}"
         return reason, reason, "Không đo được"
@@ -750,7 +801,9 @@ def trim_and_smooth_arch(
     smooth_repeat=11,
     gum_smooth_repeat=18,
     target_tris=285000,
-    step_log=None
+    step_log=None,
+    trimline=(),
+    trimline_depth=0.0
 ):
     """Trả về None nếu cắt và khắc đầy đủ, ngược lại trả về lý do cần kiểm tra lại."""
     def log_step(msg):
@@ -1028,6 +1081,11 @@ def trim_and_smooth_arch(
             bpy.ops.mesh.vertices_smooth(factor=0.65, repeat=gum_smooth_repeat)
             bpy.ops.object.mode_set(mode='OBJECT')
 
+    # Khắc sau khi làm mịn để rãnh không bị làm mờ
+    if trimline and trimline_depth > 0:
+        engrave_trimline(obj, trimline, trimline_depth)
+        log_step(f"   -> Đã khắc đường cắt khay, sâu {trimline_depth:g} mm")
+
     if target_tris > 0:
         current_tris = sum(len(p.vertices) - 2 for p in obj.data.polygons)
         if current_tris > target_tris:
@@ -1110,7 +1168,8 @@ def batch_process_stl():
 
             if imported_objs:
                 obj = imported_objs[0]
-                spikes, spikes_left = remove_gum_spikes(obj, read_trimline(in_path))
+                trimline = read_trimline(in_path)
+                spikes, spikes_left = remove_gum_spikes(obj, trimline)
                 warning = trim_and_smooth_arch(
                     obj=obj,
                     left_label=left_label,
@@ -1120,7 +1179,9 @@ def batch_process_stl():
                     smooth_repeat=SMOOTH_REPEAT,
                     gum_smooth_repeat=GUM_SMOOTH_REPEAT,
                     target_tris=TARGET_TRIANGLES,
-                    step_log=lambda m: write_progress(idx - 1, total, m, status="running", output_files=exported_list)
+                    step_log=lambda m: write_progress(idx - 1, total, m, status="running", output_files=exported_list),
+                    trimline=trimline,
+                    trimline_depth=TRIMLINE_DEPTH_MM
                 )
 
                 bpy.ops.object.select_all(action='DESELECT')
@@ -1145,11 +1206,16 @@ def batch_process_stl():
                 else:
                     good_outputs.add(out_path)
                     reasons = []
+                    no_line = TRIMLINE_DEPTH_MM > 0 and not trimline
+                    if no_line:
+                        reasons.append("Chưa khắc đường cắt: không có file Trimline")
+                        msg += f" | {reasons[-1]}"
                     if spikes_left:
                         reasons.append(f"Có {spikes_left} gai ở vùng răng, tool không tự sửa: cần xem lại mẫu")
-                        msg += f" | {reasons[0]}"
+                        msg += f" | {reasons[-1]}"
                     try:
-                        if DONE_FILE:
+                        # Thiếu đường cắt thì không ghi nhớ, để lần sau làm lại khi đã có file Trimline
+                        if DONE_FILE and not no_line:
                             mark_done(DONE_FILE, task, signature)
                     except OSError as exc:
                         print(f"Không ghi nhớ được file đã xong, lần sau sẽ làm lại: {exc}", flush=True)

@@ -15,10 +15,10 @@ from blender_worker import discover_tasks, find_done, label_warnings, plan_merge
 
 
 # Số phiên bản duy nhất: build.ps1 đọc dòng này để đặt cho bộ cài.
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.6.0"
 
 # Chỉ tăng khi cách cắt/khắc/làm mịn thay đổi: các file đã xong sẽ được làm lại.
-PROCESSING_VERSION = "1.5.1"
+PROCESSING_VERSION = "1.6.0"
 
 DEFAULT_BLENDER_EXE = r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe"
 
@@ -68,6 +68,23 @@ def find_chitubox(saved):
     return ""
 
 
+# Chạy trong cửa sổ Blender mới: bỏ các mẫu có sẵn, nạp file STL ở sau "--" rồi phóng vừa khung nhìn
+VIEWER_SCRIPT = """
+import bpy, sys
+for o in [o for o in bpy.data.objects if o.type == 'MESH']:
+    bpy.data.objects.remove(o)
+bpy.ops.wm.stl_import(filepath=sys.argv[sys.argv.index('--') + 1])
+def frame():
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                region = [r for r in area.regions if r.type == 'WINDOW'][0]
+                with bpy.context.temp_override(window=window, area=area, region=region):
+                    bpy.ops.view3d.view_all()
+bpy.app.timers.register(frame, first_interval=0.5)
+"""
+
+
 def merged_outputs(groups, since):
     """File gộp được ghi trong lần chạy này (bỏ nhóm không gộp được và file cũ của lần trước)."""
     return [
@@ -96,6 +113,10 @@ class DentalBatchApp:
 
         self.merge_enabled_var = tk.BooleanVar(value=True)
         self.merge_vars = {key: tk.StringVar(value=val) for key, val in DEFAULT_MERGE.items()}
+        # Mặc định tắt: rãnh có thể hằn lên mép khay nên cần in thử trước
+        self.trimline_enabled_var = tk.BooleanVar(value=False)
+        self.trimline_depth_var = tk.StringVar(value="0.2")
+        self.finished_outputs = []
         self.open_chitubox_var = tk.BooleanVar(value=True)
         self.chitubox_var = tk.StringVar()
         self.run_started = 0.0
@@ -184,6 +205,8 @@ class DentalBatchApp:
                 var.set(str(cfg.get("merge", {}).get(key) or DEFAULT_MERGE[key]))
             self.check_enabled_var.set(bool(cfg.get("check_enabled", True)))
             self.open_chitubox_var.set(bool(cfg.get("open_chitubox", True)))
+            self.trimline_enabled_var.set(bool(cfg.get("trimline_enabled", False)))
+            self.trimline_depth_var.set(str(cfg.get("trimline_depth") or "0.2"))
             self.chitubox_var.set(str(cfg.get("chitubox_exe", "")))
             for key, var in self.check_vars.items():
                 var.set(str(cfg.get("check", {}).get(key) or DEFAULT_CHECK[key]))
@@ -221,6 +244,8 @@ class DentalBatchApp:
             "merge": {k: v.get().strip() for k, v in self.merge_vars.items()},
             "check_enabled": self.check_enabled_var.get(),
             "open_chitubox": self.open_chitubox_var.get(),
+            "trimline_enabled": self.trimline_enabled_var.get(),
+            "trimline_depth": self.trimline_depth_var.get().strip(),
             "chitubox_exe": self.chitubox_var.get().strip(),
             "check": {k: v.get().strip() for k, v in self.check_vars.items()},
         }
@@ -321,6 +346,15 @@ class DentalBatchApp:
         ]
         parsed = self._parse_numbers(self.param_vars, specs)
         return None if parsed is None else {key: str(val) for key, val in parsed.items()}
+
+    def _collect_trimline_settings(self):
+        """Trả về {} nếu không khắc đường cắt khay, None nếu độ sâu không hợp lệ."""
+        if not self.trimline_enabled_var.get():
+            return {}
+        parsed = self._parse_numbers(
+            {"DEPTH": self.trimline_depth_var}, [("DEPTH", "Độ sâu đường cắt khay (mm)", float, 0.05, 0.5)]
+        )
+        return None if parsed is None else {"TRIMLINE_DEPTH_MM": str(parsed["DEPTH"])}
 
     def _collect_merge_options(self):
         """Trả về {} nếu không gộp, None nếu có giá trị không hợp lệ."""
@@ -536,6 +570,15 @@ class DentalBatchApp:
         frm_preset_bar = ttk.Frame(frm_params)
         frm_preset_bar.grid(row=3, column=2, columnspan=2, sticky="e", padx=10, pady=3)
 
+        frm_trimline = ttk.Frame(frm_params, style="Card.TFrame")
+        frm_trimline.grid(row=4, column=0, columnspan=4, sticky="w", padx=6, pady=3)
+        ttk.Checkbutton(
+            frm_trimline, text="Khắc đường cắt khay lên mẫu để cắt tay theo (cần file Trimline), sâu",
+            variable=self.trimline_enabled_var,
+        ).pack(side="left")
+        ttk.Entry(frm_trimline, textvariable=self.trimline_depth_var, width=5).pack(side="left", padx=4)
+        ttk.Label(frm_trimline, text="mm", background="#FFFFFF").pack(side="left")
+
         ttk.Label(frm_preset_bar, text="Phương án:", background="#FFFFFF").pack(side="left", padx=(0, 4))
         self.cmb_preset = ttk.Combobox(
             frm_preset_bar,
@@ -592,6 +635,9 @@ class DentalBatchApp:
 
         self.btn_open_out = ttk.Button(frm_ctrl, text="Mở thư mục đầu ra", command=self.open_output_folder)
         self.btn_open_out.pack(side="left", padx=(6, 0))
+
+        self.btn_view = ttk.Button(frm_ctrl, text="Xem mẫu đã xong...", command=self.view_finished_model)
+        self.btn_view.pack(side="left", padx=(6, 0))
 
         self.btn_chitubox = ttk.Button(frm_ctrl, text="Mở trong Chitubox...", command=self.choose_for_chitubox)
         self.btn_chitubox.pack(side="left", padx=(6, 0))
@@ -657,6 +703,26 @@ class DentalBatchApp:
             return False
         self.append_log(f"Đã mở trong Chitubox: {path}")
         return True
+
+    def view_finished_model(self):
+        """Mở một mẫu đã xử lý trong cửa sổ Blender riêng, kể cả khi lô vẫn đang chạy."""
+        if self.finished_outputs:
+            start = os.path.dirname(self.finished_outputs[-1])
+        else:
+            start = self.output_var.get().strip()
+        path = filedialog.askopenfilename(
+            title="Chọn mẫu đã xong để xem", initialdir=start or None,
+            filetypes=[("STL", "*.stl")], parent=self.root,
+        )
+        if not path:
+            return
+        blender = self.blender_var.get().strip()
+        try:
+            subprocess.Popen([blender, "--python-expr", VIEWER_SCRIPT, "--", os.path.normpath(path)])
+        except OSError as exc:
+            messagebox.showerror("Không mở được Blender", str(exc), parent=self.root)
+            return
+        self.append_log(f"Đang mở để xem: {path}")
 
     def choose_for_chitubox(self):
         start = os.path.dirname(self.last_merged[0]) if self.last_merged else self.output_var.get().strip()
@@ -974,8 +1040,10 @@ class DentalBatchApp:
         parsed_params = self._validate_and_collect_params()
         merge_options = self._collect_merge_options()
         check_options = self._collect_check_options()
-        if parsed_params is None or merge_options is None or check_options is None:
+        trimline_settings = self._collect_trimline_settings()
+        if None in (parsed_params, merge_options, check_options, trimline_settings):
             return
+        parsed_params.update(trimline_settings)
 
         tasks = discover_tasks(in_dirs, out_dir)
         stl_count = len(tasks)
@@ -999,6 +1067,7 @@ class DentalBatchApp:
         os.makedirs(out_dir, exist_ok=True)
         self.run_started = time.time() - 1
         self.run_groups = groups
+        self.finished_outputs = []
         self.progress_file = os.path.join(tempfile.gettempdir(), f"dental_prog_{uuid.uuid4().hex}.json")
         self.last_msg = ""
         self.is_running = True
@@ -1081,6 +1150,7 @@ class DentalBatchApp:
                 msg = data.get("message", "")
                 status = data.get("status", "running")
 
+                self.finished_outputs = data.get("output_files") or self.finished_outputs
                 self.progressbar.configure(maximum=total, value=current)
                 self.lbl_status.configure(text=f"Tiến độ: {current}/{total} ({pct}%)")
                 if msg and msg != self.last_msg:

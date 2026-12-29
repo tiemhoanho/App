@@ -284,6 +284,17 @@ class DoneRecordTests(unittest.TestCase):
         self.assertFalse(self.is_done(settings={**self.SETTINGS, "VOXEL_SIZE_MM": "0.1"}))
         self.assertFalse(self.is_done(settings={**self.SETTINGS, "APP_VERSION": "1.0.1"}))
 
+    def test_changed_trimline_is_not_done(self):
+        line = os.path.join(os.path.dirname(self.source), "Trimline_L_55.pts")
+        with open(line, "w") as f:
+            f.write("END\n1 2 3 1 2\n")
+        self.assertFalse(self.is_done())
+        worker.mark_done(self.record, self.task, worker.task_signature(self.task, self.SETTINGS))
+        self.assertTrue(self.is_done())
+        with open(line, "w") as f:
+            f.write("END\n1 2 4 1 2\n9 9 9 1 2\n")
+        self.assertFalse(self.is_done())
+
     def test_changed_engraving_is_not_done(self):
         self.assertFalse(self.is_done(task=(*self.task[:3], "LX999", *self.task[4:])))
 
@@ -513,6 +524,40 @@ class ConfigTests(unittest.TestCase):
             os.path.isfile(os.path.join(self.appdata, "Dental STL Batch Processor", "dental_batch_config.json"))
         )
         self.assertEqual(self.with_app(lambda app: app.presets["Ca khó"]["TEXT_SIZE_MM"]), "7.5")
+
+    def test_trimline_engraving_is_off_until_chosen_and_survives_restart(self):
+        def turn_on(app):
+            before = app._collect_trimline_settings()
+            app.trimline_enabled_var.set(True)
+            app.trimline_depth_var.set("0.3")
+            app._save_config()
+            return before
+        # {} giữ nguyên ghi nhớ của các file đã xong khi không khắc
+        self.assertEqual(self.with_app(turn_on), {})
+        self.assertEqual(self.with_app(lambda app: app._collect_trimline_settings()), {"TRIMLINE_DEPTH_MM": "0.3"})
+
+    def test_trimline_depth_out_of_range_is_refused(self):
+        def bad(app):
+            app.trimline_enabled_var.set(True)
+            app.trimline_depth_var.set("2")
+            with mock.patch.object(app_module.messagebox, "showerror") as error:
+                return app._collect_trimline_settings(), error.call_count
+        self.assertEqual(self.with_app(bad), (None, 1))
+
+    def test_view_button_opens_finished_model_in_blender(self):
+        def press(app):
+            app.blender_var.set(sys.executable)
+            app.finished_outputs = [os.path.normpath("D:/out/A LX001/55/Processed_L_55.stl")]
+            with mock.patch.object(app_module.filedialog, "askopenfilename", return_value="D:/out/A LX001/56/x.stl") as ask, \
+                    mock.patch.object(app_module.subprocess, "Popen") as popen:
+                click(app.root, "Xem mẫu đã xong")
+            return ask.call_args.kwargs["initialdir"], popen.call_args.args[0]
+
+        start, cmd = self.with_app(press)
+        self.assertEqual(start, os.path.normpath("D:/out/A LX001/55"))
+        self.assertEqual(cmd[0], sys.executable)
+        self.assertNotIn("--background", cmd)
+        self.assertEqual(cmd[-2:], ["--", os.path.normpath("D:/out/A LX001/56/x.stl")])
 
     def test_window_title_shows_version(self):
         self.assertRegex(app_module.APP_VERSION, r"^\d+\.\d+\.\d+$")
@@ -768,8 +813,13 @@ class EndToEndTests(unittest.TestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Không mở Chitubox thật trên máy khi chạy test
+        self.opened = []
+        patcher = mock.patch.object(app_module.DentalBatchApp, "open_in_chitubox", lambda _, path: self.opened.append(path))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def run_app(self, worker_script=None, input_dirs=None, merge=False, check=None):
+    def run_app(self, worker_script=None, input_dirs=None, merge=False, check=None, trimline=None):
         """Chạy app với Blender thật, trả về các hộp thoại [(loại, nội dung)]."""
         dialogs = []
 
@@ -791,6 +841,9 @@ class EndToEndTests(unittest.TestCase):
                 app.param_vars["VOXEL_SIZE_MM"].set("0.5")
                 app.merge_enabled_var.set(merge)
                 app.check_enabled_var.set(check is not None)
+                app.trimline_enabled_var.set(bool(trimline))  # cấu hình lần trước được nhớ lại
+                if trimline:
+                    app.trimline_depth_var.set(trimline)
                 for key, value in (check or {}).items():
                     app.check_vars[key].set(value)
                 if worker_script:
@@ -962,6 +1015,73 @@ class EndToEndTests(unittest.TestCase):
         loose = {"GOOD_MM": "4", "GOOD_PCT": "5", "BAD_MM": "5", "BAD_PCT": "1"}
         self.assertEqual(self.run_app(check=loose, merge=True)[0], "info", self.log)
         self.assertIn("Đạt", self.log)
+
+    # Đường cắt khép kín quanh khối chữ U ở cao độ 6 mm
+    RING = (
+        [((25 - 10 * j) * math.cos(a), -(35 - 10 * j) * math.sin(a), 6.0)
+         for j in (0, 1) for a in [math.pi * (i if j == 0 else 400 - i) / 400 for i in range(401)]]
+    )
+
+    def blender_json(self, code):
+        script = os.path.join(self.in_dir, "run.py")
+        os.makedirs(self.in_dir, exist_ok=True)
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(f"import sys, json; sys.path.insert(0, {ROOT!r}); sys.dont_write_bytecode = True\n"
+                    f"import bpy, blender_worker as w\n{code}\nprint('OUT=' + json.dumps(result))\n")
+        run = subprocess.run(
+            [app_module.DEFAULT_BLENDER_EXE, "--background", "--python-exit-code", "1", "--python", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return json.loads(run.stdout.split("OUT=")[1].splitlines()[0])
+
+    def test_trimline_groove_has_the_chosen_depth_and_stays_on_the_line(self):
+        src = os.path.join(self.in_dir, "a.stl")
+        write_stl(src, arch_tris(segments=200))
+        moved = self.blender_json(f"""
+w.clear_scene(); bpy.ops.wm.stl_import(filepath={src!r}); o = bpy.context.active_object
+m = o.modifiers.new('r', 'REMESH'); m.mode = 'VOXEL'; m.voxel_size = 0.15
+bpy.ops.object.modifier_apply(modifier='r')
+before = [v.co.copy() for v in o.data.vertices]
+w.engrave_trimline(o, {self.RING!r}, 0.2)
+result = [[list(a), list(v.co)] for a, v in zip(before, o.data.vertices) if (a - v.co).length > 1e-5]
+""")
+        depths = [math.dist(a, b) for a, b in moved]
+        self.assertAlmostEqual(max(depths), 0.2, delta=0.02)
+        self.assertLess(max(abs(a[2] - 6.0) for a, _ in moved), 0.5)
+        outer = [(a, b) for a, b in moved if math.hypot(a[0] / 25, a[1] / 35) > 0.9 and a[1] < -5]
+        inner = [(a, b) for a, b in moved if math.hypot(a[0] / 15, a[1] / 25) < 1.1 and a[1] < -5]
+        self.assertTrue(outer and inner)
+        self.assertTrue(all(math.hypot(*b[:2]) < math.hypot(*a[:2]) for a, b in outer))  # lõm vào, không lồi ra
+        self.assertTrue(all(math.hypot(*b[:2]) > math.hypot(*a[:2]) for a, b in inner))
+
+    def test_engraving_needs_a_trimline_file(self):
+        self.make_steps([55], "L")
+        kind, message = self.run_app(trimline="0.2")
+        self.assertEqual(kind, "warning", self.log)
+        self.assertIn("Trimline", message)
+
+        with open(os.path.join(self.in_dir, "A LX001", "55", "Trimline_L_55.pts"), "w") as f:
+            f.write("MARK\n0 0 0\n0 0 0\nEND\n" + "".join(f"{x} {y} {z} 1 2\n" for x, y, z in self.RING))
+        # Có file Trimline rồi thì phải làm lại, không coi là đã xong
+        self.assertEqual(self.run_app(trimline="0.2")[0], "info", self.log)
+        self.assertIn("Đã khắc đường cắt khay", self.log)
+        self.assertEqual(self.run_app()[0], "info", self.log)  # tắt khắc thì làm lại file không có rãnh
+        self.assertIn("Đang xử lý", self.log)
+        self.assertNotIn("Đã khắc đường cắt khay", self.log)
+
+    def test_the_groove_itself_is_not_counted_as_deviation(self):
+        src, out = (os.path.join(self.in_dir, n) for n in ("Processed_L_55.stl", "out.stl"))
+        side = tuple(z / 10 for z in range(5, 120, 2))
+        write_stl(src, arch_tris(side=side))
+        write_stl(out, [tuple((x * 0.99, y * 0.99, z) if 5.7 < z < 6.3 else (x, y, z) for x, y, z in t)
+                        for t in arch_tris(side=side)])
+        with open(os.path.join(self.in_dir, "Trimline_L_55.pts"), "w") as f:
+            f.write("END\n" + "".join(f"{x} {y} {z} 1 2\n" for x, y, z in self.RING))
+        plain, grooved = self.blender_json(
+            f"result = [w.measure_deviation({src!r}, {out!r}, 0.1, 0.25, groove=g)['over_good'] for g in (False, True)]")
+        self.assertGreater(plain, 0)
+        self.assertEqual(grooved, 0)
 
     def test_merged_file_gets_a_preview_image(self):
         self.make_steps([55], "L")
